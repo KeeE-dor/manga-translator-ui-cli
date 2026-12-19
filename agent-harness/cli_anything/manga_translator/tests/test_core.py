@@ -2261,7 +2261,7 @@ def test_concurrent_pipeline_via_api_batch_fallback_refusal_and_glossary(tmp_pat
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-concurrent")
 
-    def fake_api_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180):
+    def fake_api_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180, context_turns=None):
         # Batch with both pages: only return page 0 + extracted term, miss page 1
         if "#P0" in usr_p and "#P1" in usr_p:
             return {
@@ -2333,3 +2333,134 @@ def test_cli_check_api_and_mode_exclusivity(tmp_path: Path, monkeypatch) -> None
     # Mutual exclusion: --via api + GemLatch-only --port must fail
     r_excl2 = runner.invoke(cli, ["--json", "pipeline", "run", str(manga_dir), "--via", "api", "--port", "3006"])
     assert r_excl2.exit_code != 0
+
+
+
+# ---------------------------------------------------------------------------
+# Pure-text dialogue coherence improvements tests
+# ---------------------------------------------------------------------------
+
+
+def test_order_regions_for_reading_fixes_rtl_horizontal_band_inversion(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.manifest import order_regions_for_reading
+
+    # Reproduces Chapter 12.1 page 9: region 4 (left, y=1424) vs region 5 (right, y=1446)
+    regions = [
+        {"text": "ざんねん", "lines": [[[1150, 220], [1200, 220], [1200, 270], [1150, 270]]]},
+        {"text": "残念", "lines": [[[1100, 220], [1146, 220], [1146, 268], [1100, 268]]]},
+        {"text": "俺なら描ける", "lines": [[[260, 820], [330, 820], [330, 890], [260, 890]]]},
+        {"text": "いやん♡", "lines": [[[720, 1300], [780, 1300], [780, 1350], [720, 1350]]]},
+        {"text": "描いたことがあるから!", "lines": [[[220, 1400], [280, 1400], [280, 1448], [220, 1448]]]},
+        {"text": "だって俺はあれを", "lines": [[[1100, 1420], [1170, 1420], [1170, 1472], [1100, 1472]]]},
+    ]
+    order = order_regions_for_reading(regions, right_to_left=True)
+    # Right-side region 5 MUST precede left-side region 4 in the same horizontal band!
+    assert order.index(5) < order.index(4)
+    assert order[:3] == [0, 1, 2]
+
+    # Verify export_manifest emits region 5 before region 4 while preserving their original IDs
+    ch_dir = tmp_path / "rtl_book"
+    img = _write_dummy_image(ch_dir / "009.png")
+    _write_page_json(img, regions)
+    proj = create_project([str(ch_dir)], name="rtl_book")
+    manifest = export_manifest(proj, dedup=False, skip_punct=True)
+    p0_rows = manifest["entries"]["pages"]["0"]
+    ids = [r["id"] for r in p0_rows]
+    assert ids.index(5) < ids.index(4)
+
+
+def test_prev_context_turns_and_api_multiturn_injection(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.api_translator import (
+        ApiRuntimeSettings,
+        call_api_translate,
+    )
+    from cli_anything.manga_translator.core.manifest import (
+        build_prev_context_turns,
+        format_prev_context_block,
+    )
+
+    ch_dir = tmp_path / "ctx_book"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    p2 = _write_dummy_image(ch_dir / "3.png")
+    p3 = _write_dummy_image(ch_dir / "4.png")
+    _write_page_json(p0, [{"text": "おはよう", "translation": "早上好", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [])  # empty page must be skipped
+    _write_page_json(p2, [{"text": "試験開始!", "translation": "考试开始!", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p3, [{"text": "頑張ろう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], name="ctx_book")
+
+    turns = build_prev_context_turns(proj, 3, context_size=2)
+    assert [t["page_index"] for t in turns] == [0, 2]
+    block = format_prev_context_block(turns)
+    assert "[Page 0]" in block and "[Page 2]" in block
+    assert "#P0" not in block  # must not collide with active TSV page headers
+
+    # OpenAI multi-turn injection
+    captured_oai: list[dict[str, Any]] = []
+
+    def fake_oai(url, headers, payload, timeout, proxy):
+        captured_oai.append(payload)
+        return 200, {"choices": [{"message": {"content": "<<<TRANSLATIONS_START>>>\n#P3\n0\t加油吧\n<<<TRANSLATIONS_END>>>"}}]}, ""
+
+    oai_settings = ApiRuntimeSettings(
+        provider="openai",
+        translator_name="openai",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o",
+        api_key="k1",
+        candidates=[{"slot": 1, "api_key": "k1", "base_url": "https://api.example.com/v1", "model": "gpt-4o"}],
+    )
+    call_api_translate("sys", "curr_user", settings=oai_settings, context_turns=turns, http_post_fn=fake_oai)
+    roles = [m["role"] for m in captured_oai[0]["messages"]]
+    assert roles == ["system", "user", "assistant", "user", "assistant", "user"]
+
+    # Gemini multi-turn injection
+    captured_gem: list[dict[str, Any]] = []
+
+    def fake_gem(url, headers, payload, timeout, proxy):
+        captured_gem.append(payload)
+        return 200, {"candidates": [{"content": {"parts": [{"text": "<<<TRANSLATIONS_START>>>\n#P3\n0\t加油吧\n<<<TRANSLATIONS_END>>>"}]}}]}, ""
+
+    gem_settings = ApiRuntimeSettings(
+        provider="gemini",
+        translator_name="gemini",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-2.0-flash",
+        api_key="gk1",
+        candidates=[{"slot": 1, "api_key": "gk1", "base_url": "https://generativelanguage.googleapis.com", "model": "gemini-2.0-flash"}],
+    )
+    call_api_translate("sys", "curr_user", settings=gem_settings, context_turns=turns, http_post_fn=fake_gem)
+    gem_roles = [c["role"] for c in captured_gem[0]["contents"]]
+    assert gem_roles == ["user", "model", "user", "model", "user"]
+
+
+def test_short_phrase_static_cache_guard_in_agent_mode(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.agent_translator import start_agent_session
+
+    ch_dir = tmp_path / "cache_guard_book"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    long_line = "これは十二文字以上のとても長い固定台詞テストです"
+    _write_page_json(
+        p0,
+        [
+            {"text": "残念", "translation": "真遗憾", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": long_line, "translation": "这是一句超过十二字的固定长台词", "lines": [[[0, 20], [10, 20], [10, 30], [0, 30]]]},
+        ],
+    )
+    _write_page_json(
+        p1,
+        [
+            {"text": "残念", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": long_line, "translation": "", "lines": [[[0, 20], [10, 20], [10, 30], [0, 30]]]},
+        ],
+    )
+    proj = create_project([str(ch_dir)], name="cache_guard_book")
+    receipt = start_agent_session(proj, concurrent=False, prompt_file="", context_size=2)
+    assert receipt["ok"] is True
+    # Short phrase "残念" MUST remain in source_tsv for contextual translation; long_line hits cache
+    assert "残念" in receipt["source_tsv"]
+    assert long_line not in receipt["source_tsv"]
+    assert receipt["cache_hits_in_batch"] == 1
+    assert "[Page 0]" in receipt["previous_context"]

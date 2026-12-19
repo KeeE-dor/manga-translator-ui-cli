@@ -25,6 +25,7 @@
 - **自动清理浏览器旧标签页与旧会话**：每次新开会话以及整本翻译结束时，通过 Chrome/Edge CDP 精准删除本次任务创建的 Gemini 侧边栏会话并关闭旧标签页（`--delete-old-chat`，默认开启），绝不误删个人其他历史对话。
 - **实用细节拉满**：
   - 自动译后清洗（OpenCC 简繁转换 + 去除句末多余句号）；
+  - **纯文本连贯性增强**（全通道通用）：日漫水平带动态容差阅读重排（修复同行左右气泡倒序，保留原 ID 写回）、多轮/滑动上文回顾（`--context-size`，默认跟随 `config.json` 前 3 页）、跨气泡连句与说话人口吻约束、以及短台词（`< 12` 字）禁用静态死缓存；
   - 语义 `[BR]` 智能断行（自动跟随 `config.json` 与 `dict/system_prompt_line_break.yaml`）；
   - 可选多模态视觉上下文（`--multimodal`，默认关闭；开启后附带 ≤1280px 压缩页图）；
   - 全流程实时 JSONL 日志（`result/cli_pipeline_*.jsonl`、`result/cli_gemlatch_*.jsonl`、`result/cli_worker_*.log`）与天然断点续跑。
@@ -100,7 +101,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 81 项单元测试
+- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 84 项单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册

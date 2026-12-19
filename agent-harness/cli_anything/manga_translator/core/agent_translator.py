@@ -32,9 +32,12 @@ from cli_anything.manga_translator.core.glossary import (
 )
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
+    build_prev_context_turns,
     export_manifest,
     format_compact_tsv,
+    format_prev_context_block,
     get_work_json_path,
+    load_context_size_default,
     parse_patch_text,
 )
 from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
@@ -42,6 +45,7 @@ from cli_anything.manga_translator.utils.manga_backend import find_repo_root
 
 AGENT_SESSION_FILENAME = "agent_session.json"
 AGENT_BATCHES_DIRNAME = "agent_batches"
+MIN_CACHE_TEXT_LEN = 12
 
 
 def _project_work_dir(project: dict[str, Any]) -> Path:
@@ -258,7 +262,7 @@ def _build_batch_descriptor(
             if missing_pair_set is not None and (pidx, rid) not in missing_pair_set:
                 continue
             key = src.strip()
-            if missing_pair_set is None and key in cache:
+            if missing_pair_set is None and len(key) >= MIN_CACHE_TEXT_LEN and key in cache:
                 cached_patch.setdefault(pidx, {})[rid] = {"translation": cache[key]}
                 cache_hits += 1
             else:
@@ -322,11 +326,21 @@ def _build_batch_descriptor(
         if use_semantic_lb
         else "Output strictly `<ID>\\t<translation>` (escape literal newlines as `\\n`)."
     )
+    coherence_hint = (
+        "Read all bubbles on each page together first; for split sentences across adjacent bubbles, "
+        "translate as one natural sentence and split cleanly back into their original IDs without repeating subjects/conjunctions. "
+        "Keep speaker identity, gender tone, and honorifics consistent."
+    )
     glossary_hint = (
         f"If new proper nouns/names appear, append `{NEW_TERMS_START_MARKER}` ... `{NEW_TERMS_END_MARKER}` with `Category\\tOriginal\\tTranslation` rows."
         if state.get("extract_glossary")
         else ""
     )
+    ctx_size = int(state.get("context_size") or 0)
+    prev_context_block = ""
+    if ctx_size > 0 and page_indices:
+        turns = build_prev_context_turns(project, min(page_indices), context_size=ctx_size)
+        prev_context_block = format_prev_context_block(turns)
 
     return {
         "ok": True,
@@ -342,10 +356,11 @@ def _build_batch_descriptor(
         "source_tsv": tsv_text,
         "prompt_file": prompt_file,
         "matched_glossary": matched_glossary,
+        "previous_context": prev_context_block,
         "semantic_linebreak": use_semantic_lb,
         "extract_glossary": bool(state.get("extract_glossary", False)),
         "multimodal_images": multimodal_images,
-        "instructions": " ".join(part for part in (lb_hint, glossary_hint) if part),
+        "instructions": " ".join(part for part in (lb_hint, coherence_hint, glossary_hint) if part),
         "next_command": f'manga-translator-ui-cli --json {proj_flag}translate agent-submit "{out_hint}"',
         "log_file": state.get("log_file", ""),
     }
@@ -431,6 +446,7 @@ def start_agent_session(
     repo_root: Optional[Path] = None,
     concurrent: bool = True,
     daemon_idle_timeout: int = 600,
+    context_size: Optional[int] = None,
     daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Extract missing pages, initialize a stateful Agent self-translation session, and emit batch 1."""
@@ -466,6 +482,11 @@ def start_agent_session(
 
     log_path = create_gemlatch_log_path("cli_agent", repo_root=effective_root)
     pages_per_batch = max(1, int(batch_pages))
+    effective_ctx_size = (
+        load_context_size_default(effective_root)
+        if context_size is None
+        else max(0, int(context_size))
+    )
 
     if not concurrent:
         missing_extract = [pidx for pidx in selected_indices if not _page_has_json(pages[pidx])]
@@ -498,6 +519,7 @@ def start_agent_session(
             "version": 1,
             "concurrent": False,
             "daemon_idle_timeout": int(daemon_idle_timeout),
+            "context_size": effective_ctx_size,
             "target_lang": target_lang,
             "prompt_file": resolved_prompt,
             "batch_pages": pages_per_batch,
@@ -580,6 +602,7 @@ def start_agent_session(
         "version": 1,
         "concurrent": True,
         "daemon_idle_timeout": int(daemon_idle_timeout),
+        "context_size": effective_ctx_size,
         "target_lang": target_lang,
         "prompt_file": resolved_prompt,
         "batch_pages": pages_per_batch,

@@ -480,6 +480,7 @@ def _build_openai_request(
     candidate: dict[str, Any],
     attach_files: Optional[list[str]],
     custom_params: dict[str, Any],
+    context_turns: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = str(candidate["base_url"]).rstrip("/")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
@@ -504,6 +505,12 @@ def _build_openai_request(
     messages: list[dict[str, Any]] = []
     if system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt})
+    for turn in context_turns or []:
+        u_tsv = str(turn.get("user_tsv") or "").strip()
+        a_tsv = str(turn.get("assistant_tsv") or "").strip()
+        if u_tsv and a_tsv:
+            messages.append({"role": "user", "content": u_tsv})
+            messages.append({"role": "assistant", "content": a_tsv})
     messages.append({"role": "user", "content": user_content})
 
     payload: dict[str, Any] = {
@@ -523,6 +530,7 @@ def _build_gemini_request(
     candidate: dict[str, Any],
     attach_files: Optional[list[str]],
     custom_params: dict[str, Any],
+    context_turns: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = str(candidate["base_url"]).rstrip("/")
     model = str(candidate["model"])
@@ -548,8 +556,17 @@ def _build_gemini_request(
                 }
             )
 
+    contents: list[dict[str, Any]] = []
+    for turn in context_turns or []:
+        u_tsv = str(turn.get("user_tsv") or "").strip()
+        a_tsv = str(turn.get("assistant_tsv") or "").strip()
+        if u_tsv and a_tsv:
+            contents.append({"role": "user", "parts": [{"text": u_tsv}]})
+            contents.append({"role": "model", "parts": [{"text": a_tsv}]})
+    contents.append({"role": "user", "parts": parts})
+
     payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": parts}],
+        "contents": contents,
         "safetySettings": [
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
             {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
@@ -608,6 +625,7 @@ def call_api_translate(
     attach_files: Optional[list[str]] = None,
     timeout_sec: int = 180,
     http_post_fn: Optional[Callable[..., tuple[int, dict[str, Any], str]]] = None,
+    context_turns: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Execute one direct API call with RPM throttling and multi-slot failover."""
     ordered = _order_candidates(settings)
@@ -631,6 +649,7 @@ def call_api_translate(
                 candidate=cand,
                 attach_files=attach_files,
                 custom_params=settings.custom_api_params,
+                context_turns=context_turns,
             )
         else:
             url, headers, payload = _build_openai_request(
@@ -639,6 +658,7 @@ def call_api_translate(
                 candidate=cand,
                 attach_files=attach_files,
                 custom_params=settings.custom_api_params,
+                context_turns=context_turns,
             )
 
         try:
@@ -769,6 +789,14 @@ def build_api_prompts(
     sys_parts.append(
         "4. Wrap the complete TSV strictly between `<<<TRANSLATIONS_START>>>` and `<<<TRANSLATIONS_END>>>`."
     )
+    sys_parts.append(
+        "COHERENCE RULES:\n"
+        "- Read all bubbles on the page together first; when adjacent bubbles form a split sentence "
+        "(e.g., ending with `を/が/て/から/けど/のに/…`), translate as one natural Chinese sentence "
+        "and split cleanly back into their original IDs WITHOUT repeating subjects/conjunctions.\n"
+        "- Use Japanese first-person pronouns (`俺/僕/私/あたし`) and sentence endings to keep "
+        "speaker identity, gender tone, and honorifics consistent."
+    )
     if multimodal:
         sys_parts.append(
             "5. Attached manga page image(s) provide visual context for speaker gender, tone, and SFX. Use them only to improve translation accuracy."
@@ -816,6 +844,7 @@ def translate_via_api(
     api_base: Optional[str] = None,
     call_fn: Optional[Callable[..., dict[str, Any]]] = None,
     repo_root: Optional[Path] = None,
+    context_size: Optional[int] = None,
 ) -> dict[str, Any]:
     """Translate an exported Compact TSV manifest in batches via direct API calls."""
     effective_root = repo_root
@@ -899,6 +928,14 @@ def translate_via_api(
     combined_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
     skipped_batches: list[dict[str, Any]] = []
     extracted_terms_count = 0
+    from cli_anything.manga_translator.core.manifest import (
+        build_prev_context_turns,
+        load_context_size_default,
+    )
+
+    effective_ctx_size = (
+        load_context_size_default(effective_root) if context_size is None else max(0, int(context_size))
+    )
 
     with tempfile.TemporaryDirectory(prefix="mtu_api_mm_") as mm_tmp:
         mm_dir = Path(mm_tmp)
@@ -910,6 +947,13 @@ def translate_via_api(
             attachments: list[str] = []
             if multimodal:
                 attachments = _prepare_batch_attachments(project, batch, mm_dir, max_size=multimodal_max_size)
+
+            batch_page_keys = sorted(int(k) for k in (batch.get("pages") or {}).keys())
+            ctx_turns = (
+                build_prev_context_turns(project, min(batch_page_keys), context_size=effective_ctx_size)
+                if (batch_page_keys and effective_ctx_size > 0)
+                else []
+            )
 
             cur_batch = batch
             last_refusal = False
@@ -947,6 +991,7 @@ def translate_via_api(
                         settings=settings,
                         attach_files=(attachments if (attachments and attempt == 0) else None),
                         timeout_sec=timeout_sec,
+                        context_turns=ctx_turns or None,
                     )
                 except ApiTranslateError as exc:
                     append_gemlatch_log(

@@ -38,11 +38,17 @@ from cli_anything.manga_translator.core.glossary import (
 )
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
+    build_prev_context_turns,
     export_manifest,
     format_compact_tsv,
+    format_prev_context_block,
     get_work_json_path,
+    load_context_size_default,
+    order_regions_for_reading,
     parse_patch_text,
 )
+
+MIN_CACHE_TEXT_LEN = 12
 from cli_anything.manga_translator.core.project import parse_pages_spec, refresh_project_pages
 from cli_anything.manga_translator.utils.manga_backend import (
     PersistentBackendWorker,
@@ -300,6 +306,7 @@ def run_concurrent_pipeline(
     api_call_fn: Any = None,
     worker_factory: Any = None,
     invoke_gemlatch_fn: Any = None,
+    context_size: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run page-level concurrent Extract <-> Translate <-> Render pipeline."""
     norm_via = str(via or "gemlatch").strip().lower()
@@ -334,6 +341,7 @@ def run_concurrent_pipeline(
         def _invoke_api_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
             sys_p = str(kwargs.pop("_api_system_prompt", "") or "")
             usr_p = str(kwargs.pop("_api_user_prompt", "") or _task_text)
+            ctx_turns = kwargs.pop("_api_context_turns", None)
             attach = kwargs.get("attach_files")
             t_sec = int(kwargs.get("timeout_sec") or gemlatch_timeout_sec or 180)
             try:
@@ -343,6 +351,7 @@ def run_concurrent_pipeline(
                     settings=api_settings,
                     attach_files=attach,
                     timeout_sec=t_sec,
+                    context_turns=ctx_turns,
                 )
             except ApiTranslateError as exc:
                 is_fatal = exc.error in {"api_config_error", "api_auth_error"}
@@ -425,6 +434,9 @@ def run_concurrent_pipeline(
     stop_event = threading.Event()
     fatal_error: list[BaseException] = []
 
+    effective_ctx_size = (
+        load_context_size_default(repo_root) if context_size is None else max(0, int(context_size))
+    )
     translation_cache: dict[str, str] = {}
     cache_hits = 0
     extracted_pages = 0
@@ -534,6 +546,11 @@ def run_concurrent_pipeline(
                 "attach_files": None,
             }
             if norm_via == "api":
+                ctx_turns = (
+                    build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
+                    if effective_ctx_size > 0
+                    else []
+                )
                 sys_p, usr_p = build_api_prompts(
                     f_sub,
                     target_lang=target_lang,
@@ -549,6 +566,7 @@ def run_concurrent_pipeline(
                 retry_task = usr_p
                 retry_kwargs["_api_system_prompt"] = sys_p
                 retry_kwargs["_api_user_prompt"] = usr_p
+                retry_kwargs["_api_context_turns"] = ctx_turns or None
             else:
                 retry_task = _build_task_prompt(
                     f_sub,
@@ -563,6 +581,11 @@ def run_concurrent_pipeline(
                     multimodal=False,
                     extract_glossary=use_extract_glossary,
                 )
+                if fpidx > 0 and effective_ctx_size > 0:
+                    ctx_turns = build_prev_context_turns(project, fpidx, context_size=effective_ctx_size)
+                    ctx_block = format_prev_context_block(ctx_turns)
+                    if ctx_block:
+                        retry_task = f"{ctx_block}\n\n{retry_task}"
             real_send_count_ref[0] += 1
             old_url = active_chat_url_ref[0]
             if invoke_fn is _invoke_gemlatch and delete_old_chat and old_url:
@@ -735,12 +758,20 @@ def run_concurrent_pipeline(
                     p_ulc: dict[int, int] = {}
                     for rid, src in rows_tuples:
                         key = src.strip()
-                        if key in translation_cache:
+                        if len(key) >= MIN_CACHE_TEXT_LEN and key in translation_cache:
                             p_cached[rid] = {"translation": translation_cache[key]}
                             cache_hits += 1
                         else:
                             p_uncached.append((rid, src))
                             p_ulc[rid] = lc_map[rid]
+                    if p_uncached:
+                        with project_lock:
+                            _hj, _regs = _page_has_json_and_regions(pages[pidx])
+                        if _hj and _regs:
+                            order = order_regions_for_reading(_regs)
+                            rank = {rid: pos for pos, rid in enumerate(order)}
+                            p_uncached.sort(key=lambda item: rank.get(item[0], len(rank) + item[0]))
+                            p_ulc = {rid: p_ulc[rid] for rid, _s in p_uncached}
                     cached_patches_map[pidx] = p_cached
                     if not p_uncached:
                         _apply_page_patch(pidx, p_cached)
@@ -791,9 +822,15 @@ def run_concurrent_pipeline(
                     for _rid, t in rows
                 ]
                 batch_glossary = session_glossary.match_for_texts(batch_texts)
+                continue_chat = (real_send_count > 1) if norm_via == "gemlatch" else False
                 api_extra_kwargs: dict[str, Any] = {}
                 if norm_via == "api":
                     include_guidelines = True
+                    ctx_turns = (
+                        build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
+                        if effective_ctx_size > 0
+                        else []
+                    )
                     sys_p, usr_p = build_api_prompts(
                         batch_obj,
                         target_lang=target_lang,
@@ -809,6 +846,7 @@ def run_concurrent_pipeline(
                     task_text = usr_p
                     api_extra_kwargs["_api_system_prompt"] = sys_p
                     api_extra_kwargs["_api_user_prompt"] = usr_p
+                    api_extra_kwargs["_api_context_turns"] = ctx_turns or None
                 else:
                     task_text = _build_task_prompt(
                         batch_obj,
@@ -823,6 +861,11 @@ def run_concurrent_pipeline(
                         multimodal=bool(multimodal),
                         extract_glossary=use_extract_glossary,
                     )
+                    if (not continue_chat) and min(active_pages) > 0 and effective_ctx_size > 0:
+                        ctx_turns = build_prev_context_turns(project, min(active_pages), context_size=effective_ctx_size)
+                        ctx_block = format_prev_context_block(ctx_turns)
+                        if ctx_block:
+                            task_text = f"{ctx_block}\n\n{task_text}"
                 with tempfile.TemporaryDirectory(prefix=f"mt_mm_b{active_pages[0]}_") as mm_dir:
                     attachments = (
                         _prepare_batch_attachments(
@@ -835,7 +878,7 @@ def run_concurrent_pipeline(
                         "port": port,
                         "cdp_port": cdp_port,
                         "timeout_sec": gemlatch_timeout_sec,
-                        "continue_chat": (real_send_count > 1) if norm_via == "gemlatch" else False,
+                        "continue_chat": continue_chat,
                         "mention": mention,
                         "web_model": web_model,
                         "ui_mode": ui_mode,
@@ -1369,6 +1412,7 @@ def run_pipeline(
     api_provider: Optional[str] = None,
     api_model: Optional[str] = None,
     api_base: Optional[str] = None,
+    context_size: Optional[int] = None,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
@@ -1401,6 +1445,7 @@ def run_pipeline(
             save_glossary_name=save_glossary_name,
             concurrent=concurrent,
             daemon_idle_timeout=daemon_idle_timeout,
+            context_size=context_size,
         )
 
     if mode in {"gemlatch", "api"} and concurrent:
@@ -1439,6 +1484,7 @@ def run_pipeline(
             api_provider=api_provider,
             api_model=api_model,
             api_base=api_base,
+            context_size=context_size,
         )
 
     summary: dict[str, Any] = {"ok": True, "via": mode, "stages": {}}
@@ -1570,6 +1616,7 @@ def run_pipeline(
             api_provider=api_provider,
             api_model=api_model,
             api_base=api_base,
+            context_size=context_size,
         )
         summary["stages"]["translate_api"] = {
             "provider": trans_res["provider"],
@@ -1613,6 +1660,7 @@ def run_pipeline(
             extract_glossary=extract_glossary,
             save_glossary=save_glossary,
             save_glossary_name=save_glossary_name,
+            context_size=context_size,
         )
         summary["stages"]["translate_gemlatch"] = {
             "batches": trans_res["batches"],

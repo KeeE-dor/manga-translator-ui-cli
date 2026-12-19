@@ -720,6 +720,7 @@ def translate_check_api(
 @click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None)
 @click.option("--api-model", default=None)
 @click.option("--api-base", default=None)
+@click.option("--context-size", type=int, default=None, help="Previous translated pages to include as multi-turn context (defaults to config.json cli.context_size).")
 @click.option("--all", "include_all", is_flag=True, help="Re-translate regions that already have translations.")
 @click.option("--no-apply", is_flag=True, help="Return translated TSV/JSON without writing page JSONs.")
 @click.option("--keep-original-txt", is_flag=True, help="Keep originals/*_original.txt after apply.")
@@ -743,6 +744,7 @@ def translate_api_cmd(
     api_provider: Optional[str],
     api_model: Optional[str],
     api_base: Optional[str],
+    context_size: Optional[int],
     include_all: bool,
     no_apply: bool,
     keep_original_txt: bool,
@@ -805,6 +807,7 @@ def translate_api_cmd(
         api_provider=api_provider,
         api_model=api_model,
         api_base=api_base,
+        context_size=context_size,
     )
     if not no_apply and not state.dry_run:
         trans_res["batch_apply_receipts"] = batch_apply_receipts
@@ -1344,6 +1347,7 @@ def pipeline() -> None:
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
 @click.option("--gemlatch-timeout-sec", type=int, default=600, show_default=True)
 @click.option("--daemon-idle-timeout", type=int, default=600, show_default=True, help="Idle seconds before Agent GPU daemon auto-shuts down (0 = disable).")
+@click.option("--context-size", type=int, default=None, help="Previous translated pages to include as context (defaults to config.json cli.context_size).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
 @_PASS_STATE
 @_handle_errors
@@ -1386,6 +1390,7 @@ def pipeline_run(
     timeout_sec: int,
     gemlatch_timeout_sec: int,
     daemon_idle_timeout: int,
+    context_size: Optional[int],
     overwrite: bool,
 ) -> None:
     """Execute the full automated manga translation workflow."""
@@ -1450,6 +1455,7 @@ def pipeline_run(
     timeout_sec = int(_pick("timeout_sec", timeout_sec))
     gemlatch_timeout_sec = int(_pick("gemlatch_timeout_sec", gemlatch_timeout_sec))
     daemon_idle_timeout = int(_pick("daemon_idle_timeout", daemon_idle_timeout))
+    context_size = _pick("context_size", context_size)
     api_provider = _pick("api_provider", api_provider)
     api_model = _pick("api_model", api_model)
     api_base = _pick("api_base", api_base)
@@ -1491,6 +1497,7 @@ def pipeline_run(
         timeout_sec=timeout_sec,
         gemlatch_timeout_sec=gemlatch_timeout_sec,
         daemon_idle_timeout=daemon_idle_timeout,
+        context_size=int(context_size) if context_size is not None else None,
         api_provider=api_provider,
         api_model=api_model,
         api_base=api_base,

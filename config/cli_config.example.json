@@ -32,5 +32,6 @@
   "daemon_idle_timeout": 600,
   "api_provider": null,
   "api_model": null,
-  "api_base": null
+  "api_base": null,
+  "context_size": null
 }

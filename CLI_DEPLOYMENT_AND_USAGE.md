@@ -195,6 +195,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 | `--concurrent / --no-concurrent` | `concurrent` | 启用三路并发流水线（`gemlatch`、`api`、`agent` 均默认开启；`agent` 模式通过本地常驻 GPU 守护进程实现边翻边提边渲染） |
 | `--daemon-idle-timeout` | `600` | `agent` 并发模式下后台 GPU 守护进程空闲自动退出释放显存的秒数（默认 600 秒） |
 | `--batch-pages` | `5` | 每批合并发送的页数；失败/风控时自动降级为逐页发送 |
+| `--context-size` | 跟随 `config.json`（默认 `3`） | 跨批次/新会话附带的前 N 页已译上文回顾（`api` 走真实多轮消息，`gemlatch`/`agent` 附带只读上文；传 `0` 关闭） |
 | `--max-retries` | `3` | 单页失败/漏行/拒答时的独立重试次数 |
 | `--prompt-file` | `dict/日漫翻译提示词.yaml`（存在时） | 自定义提示词路径（只读，不读取也不写回术语表），传 `""` 可禁用默认提示词 |
 | `--glossary` | 空（不加载） | 指定 `dict/glossaries/` 下的独立术语表名称或路径；不传则从空白开始 |

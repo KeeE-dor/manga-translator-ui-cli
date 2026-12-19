@@ -22,7 +22,10 @@ from cli_anything.manga_translator.core.glossary import (
     parse_new_terms_block,
 )
 from cli_anything.manga_translator.core.manifest import (
+    build_prev_context_turns,
     format_compact_tsv,
+    format_prev_context_block,
+    load_context_size_default,
     parse_patch_text,
 )
 from cli_anything.manga_translator.utils.manga_backend import (
@@ -505,7 +508,10 @@ def _build_task_prompt(
             "2. Preserve the EXACT structure and IDs (#D with D0, D1... and #P<n> with integer region IDs).\n"
             f"3. {lb_input_note}"
             "4. Do NOT skip any ID. Output ONLY translated text (no notes, no original text, and NEVER echo the task JSON).\n"
-            f"5. Put the complete translated TSV strictly between `{_START_MARKER}` and `{_END_MARKER}` directly in your final assistant message (inside the required GL_RESULT delimiters if requested). Do NOT call `report_task_done`.\n"
+            "5. Put the complete translated TSV strictly between `{_START_MARKER}` and `{_END_MARKER}` directly in your final assistant message (inside the required GL_RESULT delimiters if requested). Do NOT call `report_task_done`.\n"
+            "COHERENCE RULES:\n"
+            "- Read all bubbles on the page together first; when adjacent bubbles form a split sentence (e.g., ending with `を/が/て/から/けど/のに/…`), translate as one natural Chinese sentence and split cleanly back into their original IDs WITHOUT repeating subjects/conjunctions.\n"
+            "- Use Japanese first-person pronouns (`俺/僕/私/あたし`) and sentence endings to keep speaker identity, gender tone, and honorifics consistent.\n"
         )
         parts = [header]
         if prompt_instructions:
@@ -928,6 +934,7 @@ def translate_via_gemlatch(
     extract_glossary: Optional[bool] = None,
     save_glossary: bool = False,
     save_glossary_name: Optional[str] = None,
+    context_size: Optional[int] = None,
 ) -> dict[str, Any]:
     """Translate a Compact TSV manifest end-to-end via GemLatch with missing-line retries.
 
@@ -1066,6 +1073,9 @@ def translate_via_gemlatch(
         )
 
     refresh_interval = max(0, int(prompt_refresh_every))
+    effective_ctx_size = (
+        load_context_size_default(repo_root) if context_size is None else max(0, int(context_size))
+    )
     active_chat_url: Optional[str] = None
     try:
         for batch_idx, batch in enumerate(batches, start=1):
@@ -1087,6 +1097,12 @@ def translate_via_gemlatch(
                 multimodal=bool(multimodal and batch.get("pages")),
                 extract_glossary=use_extract_glossary,
             )
+            batch_page_keys = sorted(int(k) for k in (batch.get("pages") or {}).keys())
+            if batch_idx == 1 and batch_page_keys and min(batch_page_keys) > 0 and effective_ctx_size > 0:
+                ctx_turns = build_prev_context_turns(project, min(batch_page_keys), context_size=effective_ctx_size)
+                ctx_block = format_prev_context_block(ctx_turns)
+                if ctx_block:
+                    task_text = f"{ctx_block}\n\n{task_text}"
             with tempfile.TemporaryDirectory(prefix="mt_mm_") as mm_dir:
                 batch_attachments = (
                     _prepare_batch_attachments(project, batch, Path(mm_dir), max_size=multimodal_max_size)

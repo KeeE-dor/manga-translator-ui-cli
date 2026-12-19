@@ -46,6 +46,7 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "api_provider": None,
     "api_model": None,
     "api_base": None,
+    "context_size": None,
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(
