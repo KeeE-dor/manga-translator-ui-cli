@@ -24,6 +24,11 @@ from cli_anything.manga_translator.core.gemlatch_translator import (
     check_gemlatch_health,
     translate_via_gemlatch,
 )
+from cli_anything.manga_translator.core.glossary import (
+    list_glossary_files,
+    load_glossary_file,
+    resolve_glossary_path,
+)
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
     export_manifest,
@@ -1008,6 +1013,10 @@ def pipeline() -> None:
 @click.option("--multimodal/--no-multimodal", default=False, show_default=True, help="Attach resized manga page image(s) to Gemini Web for visual context.")
 @click.option("--multimodal-max-size", type=int, default=1280, show_default=True)
 @click.option("--delete-old-chat/--no-delete-old-chat", default=True, show_default=True, help="Delete the previous GemLatch-created Gemini chat from sidebar when opening a new chat.")
+@click.option("--glossary", "glossary_file", default=None, help="Optional glossary name (in dict/glossaries/) or file path; defaults to empty.")
+@click.option("--extract-glossary/--no-extract-glossary", default=None, help="Auto-extract proper nouns/names during translation (defaults to config.json).")
+@click.option("--save-glossary/--no-save-glossary", default=False, show_default=True, help="Persist extracted session glossary to dict/glossaries/ after translation (default: discard on finish).")
+@click.option("--save-glossary-name", default=None, help="Target glossary filename when --save-glossary is enabled (defaults to manga folder name).")
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
 @click.option("--gemlatch-timeout-sec", type=int, default=600, show_default=True)
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
@@ -1041,6 +1050,10 @@ def pipeline_run(
     multimodal: bool,
     multimodal_max_size: int,
     delete_old_chat: bool,
+    glossary_file: Optional[str],
+    extract_glossary: Optional[bool],
+    save_glossary: bool,
+    save_glossary_name: Optional[str],
     timeout_sec: int,
     gemlatch_timeout_sec: int,
     overwrite: bool,
@@ -1074,12 +1087,64 @@ def pipeline_run(
         multimodal_max_size=multimodal_max_size,
         delete_old_chat=delete_old_chat,
         batch_pages=batch_pages,
+        glossary_file=glossary_file,
+        extract_glossary=extract_glossary,
+        save_glossary=save_glossary,
+        save_glossary_name=save_glossary_name,
         concurrent=concurrent,
         timeout_sec=timeout_sec,
         gemlatch_timeout_sec=gemlatch_timeout_sec,
         overwrite=overwrite,
     )
     _emit(state, res, f"Pipeline ({via}) ok={res['ok']} stages={list(res['stages'].keys())}")
+
+
+# ---------------------------------------------------------------------------
+# glossary group
+# ---------------------------------------------------------------------------
+
+@cli.group()
+def glossary() -> None:
+    """List, inspect, and delete standalone glossary files under dict/glossaries/."""
+
+
+@glossary.command("list")
+@_PASS_STATE
+@_handle_errors
+def glossary_list(state: _CliState) -> None:
+    """List available glossaries under ``dict/glossaries/``."""
+    items = list_glossary_files()
+    payload = {"ok": True, "glossaries": items}
+    if state.json_mode:
+        _emit(state, payload)
+    else:
+        rows = [[g["name"], g["filename"], str(g["term_count"])] for g in items]
+        state.skin.table(["Name", "File", "Terms"], rows)
+
+
+@glossary.command("show")
+@click.argument("name")
+@_PASS_STATE
+@_handle_errors
+def glossary_show(state: _CliState, name: str) -> None:
+    """Display the contents of a glossary file."""
+    path = resolve_glossary_path(name, for_save=False)
+    data = load_glossary_file(path)
+    payload = {"ok": True, "name": path.stem, "path": str(path), "glossary": data}
+    _emit(state, payload)
+
+
+@glossary.command("delete")
+@click.argument("name")
+@_PASS_STATE
+@_handle_errors
+def glossary_delete(state: _CliState, name: str) -> None:
+    """Delete a glossary file from ``dict/glossaries/``."""
+    path = resolve_glossary_path(name, for_save=False)
+    if not path.is_file():
+        raise FileNotFoundError(f"Glossary file not found: {path}")
+    path.unlink()
+    _emit(state, {"ok": True, "deleted": str(path)}, f"Deleted glossary {path}")
 
 
 # ---------------------------------------------------------------------------

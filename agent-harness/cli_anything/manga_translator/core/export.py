@@ -31,6 +31,11 @@ from cli_anything.manga_translator.core.gemlatch_translator import (
     resolve_default_prompt_file,
     translate_via_gemlatch,
 )
+from cli_anything.manga_translator.core.glossary import (
+    SessionGlossary,
+    load_extract_glossary_default,
+    parse_new_terms_block,
+)
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
     export_manifest,
@@ -284,6 +289,10 @@ def run_concurrent_pipeline(
     multimodal_max_size: int = 1280,
     delete_old_chat: bool = True,
     batch_pages: int = 5,
+    glossary_file: Optional[str] = None,
+    extract_glossary: Optional[bool] = None,
+    save_glossary: bool = False,
+    save_glossary_name: Optional[str] = None,
     worker_factory: Any = None,
     invoke_gemlatch_fn: Any = None,
 ) -> dict[str, Any]:
@@ -326,7 +335,14 @@ def run_concurrent_pipeline(
     cfg_lb_enabled, cfg_lb_prompt = _load_semantic_linebreak_config(repo_root)
     use_semantic_lb = cfg_lb_enabled if semantic_linebreak is None else bool(semantic_linebreak)
     lb_instructions = cfg_lb_prompt if use_semantic_lb else ""
-    glossary = project.get("glossary") if isinstance(project.get("glossary"), dict) else {}
+    extra_glossary = project.get("glossary") if isinstance(project.get("glossary"), dict) else {}
+    use_extract_glossary = (
+        load_extract_glossary_default(repo_root) if extract_glossary is None else bool(extract_glossary)
+    )
+    session_glossary = SessionGlossary()
+    session_glossary.load_initial(glossary_file, repo_root=repo_root, extra_flat=extra_glossary)
+    extracted_terms_count = 0
+    saved_glossary_path = ""
     log_path = create_gemlatch_log_path("cli_pipeline", repo_root=repo_root)
     worker_log_file = ""
     append_gemlatch_log(
@@ -423,6 +439,7 @@ def run_concurrent_pipeline(
         real_send_count_ref: list[int],
     ) -> tuple[bool, dict[int, Any], bool]:
         """Retry one page individually with fresh chat + guidelines up to max_retries times."""
+        nonlocal extracted_terms_count
         page_patch_map: dict[int, Any] = dict(existing_page_patch)
         page_batch = {
             "dedup_entries": {},
@@ -446,18 +463,20 @@ def run_concurrent_pipeline(
             missing_info = find_missing_entries(page_batch, {"dedup": {}, "pages": {fpidx: page_patch_map}})
             if missing_info["missing_count"] == 0:
                 return True, page_patch_map, last_refusal
-            sub_batch = _build_subset_batch(page_batch, missing_info) if attempt > 1 else page_batch
+            f_sub = _build_subset_batch(page_batch, missing_info) if attempt > 1 else page_batch
+            retry_glossary = session_glossary.match_for_texts([t for _rid, t in orig_rows])
             retry_task = _build_task_prompt(
-                sub_batch,
+                f_sub,
                 target_lang=target_lang,
                 prompt_instructions=prompt_instructions,
-                glossary=glossary,
+                glossary=retry_glossary,
                 batch_index=fpidx + 1,
                 total_batches=total_pages,
                 is_retry=True,
                 include_guidelines=True,
                 line_break_instructions=lb_instructions,
                 multimodal=False,
+                extract_glossary=use_extract_glossary,
             )
             real_send_count_ref[0] += 1
             retry_kwargs: dict[str, Any] = {
@@ -479,7 +498,7 @@ def run_concurrent_pipeline(
                     "event": "page_translate_request",
                     "page": fpidx,
                     "attempt": attempt,
-                    "region_count": sub_batch.get("region_count", 0),
+                    "region_count": f_sub.get("region_count", 0),
                     "continue_chat": False,
                     "include_guidelines": True,
                     "prompt_chars": len(retry_task),
@@ -512,6 +531,8 @@ def run_concurrent_pipeline(
                     return False, page_patch_map, last_refusal
                 last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                 continue
+            if use_extract_glossary:
+                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(retry_report))
             retry_block = extract_translation_block(retry_report)
             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
             if retry_refusal:
@@ -553,7 +574,7 @@ def run_concurrent_pipeline(
         return missing_info["missing_count"] == 0, page_patch_map, last_refusal
 
     def _gemlatch_worker() -> None:
-        nonlocal cache_hits, translated_pages
+        nonlocal cache_hits, translated_pages, extracted_terms_count, saved_glossary_path
         real_send_count_ref = [0]
         active_chat_url_ref: list[Optional[str]] = [None]
         pages_per_batch = max(1, int(batch_pages))
@@ -689,17 +710,24 @@ def run_concurrent_pipeline(
                     real_send_count == 1
                     or (refresh_interval > 0 and (real_send_count - 1) % refresh_interval == 0)
                 )
+                batch_texts = [
+                    str(t or "")
+                    for rows in uncached_pages_map.values()
+                    for _rid, t in rows
+                ]
+                batch_glossary = session_glossary.match_for_texts(batch_texts)
                 task_text = _build_task_prompt(
                     batch_obj,
                     target_lang=target_lang,
                     prompt_instructions=prompt_instructions,
-                    glossary=glossary,
+                    glossary=batch_glossary,
                     batch_index=active_pages[0] + 1,
                     total_batches=total_pages,
                     is_retry=False,
                     include_guidelines=include_guidelines,
                     line_break_instructions=lb_instructions,
                     multimodal=bool(multimodal),
+                    extract_glossary=use_extract_glossary,
                 )
                 with tempfile.TemporaryDirectory(prefix=f"mt_mm_b{active_pages[0]}_") as mm_dir:
                     attachments = (
@@ -763,9 +791,8 @@ def run_concurrent_pipeline(
                         batch_refusal = batch_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                         report = {"summary": str(exc)}
 
-                if stop_event.is_set():
-                    break
-
+                if use_extract_glossary:
+                    extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
                 block = extract_translation_block(report)
                 page_patch = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
                 _merge_patch(gemlatch_patch, page_patch)
@@ -856,17 +883,24 @@ def run_concurrent_pipeline(
                         while missing_info["missing_count"] > 0 and retry_round < max(0, int(max_retries)):
                             retry_round += 1
                             subset_batch = _build_subset_batch(batch_obj, missing_info)
+                            subset_texts = [
+                                str(t or "")
+                                for rows in (subset_batch.get("pages") or {}).values()
+                                for _rid, t in rows
+                            ]
+                            retry_glossary = session_glossary.match_for_texts(subset_texts)
                             retry_task = _build_task_prompt(
                                 subset_batch,
                                 target_lang=target_lang,
                                 prompt_instructions=prompt_instructions,
-                                glossary=glossary,
+                                glossary=retry_glossary,
                                 batch_index=fpidx + 1,
                                 total_batches=total_pages,
                                 is_retry=True,
                                 include_guidelines=True,
                                 line_break_instructions=lb_instructions,
                                 multimodal=False,
+                                extract_glossary=use_extract_glossary,
                             )
                             real_send_count_ref[0] += 1
                             retry_kwargs = {
@@ -987,6 +1021,14 @@ def run_concurrent_pipeline(
             fatal_error.append(exc)
             stop_event.set()
         finally:
+            if save_glossary and session_glossary.count() > 0:
+                default_name = save_glossary_name or str(project.get("name") or "session_glossary")
+                try:
+                    saved_p = session_glossary.save_to(default_name, repo_root=repo_root)
+                    saved_glossary_path = str(saved_p)
+                except Exception:
+                    saved_glossary_path = ""
+            session_glossary.clear()
             if delete_old_chat and active_chat_url_ref[0] and invoke_fn is _invoke_gemlatch:
                 deleted_final = _delete_cdp_gemini_chat(cdp_port, active_chat_url_ref[0])
                 append_gemlatch_log(
@@ -1158,6 +1200,8 @@ def run_concurrent_pipeline(
             "cache_hits": cache_hits,
             "skipped_pages": len(skipped_pages),
             "failed_pages": len(failed_pages),
+            "extracted_terms_count": extracted_terms_count,
+            "saved_glossary_path": saved_glossary_path,
             "worker_log_file": worker_log_file,
         },
     )
@@ -1172,6 +1216,8 @@ def run_concurrent_pipeline(
         "cache_hits": cache_hits,
         "skipped_pages": skipped_pages,
         "failed_pages": failed_pages,
+        "extracted_terms_count": extracted_terms_count,
+        "saved_glossary_path": saved_glossary_path,
         "rendered_paths": rendered_paths,
         "log_file": str(log_path) if log_path else "",
         "worker_log_file": worker_log_file,
@@ -1218,6 +1264,10 @@ def run_pipeline(
     multimodal_max_size: int = 1280,
     delete_old_chat: bool = True,
     batch_pages: int = 5,
+    glossary_file: Optional[str] = None,
+    extract_glossary: Optional[bool] = None,
+    save_glossary: bool = False,
+    save_glossary_name: Optional[str] = None,
     concurrent: bool = True,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
@@ -1253,6 +1303,10 @@ def run_pipeline(
             multimodal_max_size=multimodal_max_size,
             delete_old_chat=delete_old_chat,
             batch_pages=batch_pages,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
         )
 
     summary: dict[str, Any] = {"ok": True, "via": mode, "stages": {}}
@@ -1383,6 +1437,10 @@ def run_pipeline(
             multimodal_max_size=multimodal_max_size,
             delete_old_chat=delete_old_chat,
             batch_pages=batch_pages,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
         )
         summary["stages"]["translate_gemlatch"] = {
             "batches": trans_res["batches"],
@@ -1390,6 +1448,8 @@ def run_pipeline(
             "translated_regions": trans_res["translated_regions"],
             "missing": trans_res["missing"],
             "skipped_batches": trans_res.get("skipped_batches", []),
+            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
+            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
             "log_file": trans_res.get("log_file", ""),
         }
         summary["log_file"] = trans_res.get("log_file", "")

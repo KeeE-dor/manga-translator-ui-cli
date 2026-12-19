@@ -16,6 +16,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from cli_anything.manga_translator.core.glossary import (
+    SessionGlossary,
+    load_extract_glossary_default,
+    parse_new_terms_block,
+)
 from cli_anything.manga_translator.core.manifest import (
     format_compact_tsv,
     parse_patch_text,
@@ -473,6 +478,7 @@ def _build_task_prompt(
     include_guidelines: bool = True,
     line_break_instructions: str = "",
     multimodal: bool = False,
+    extract_glossary: bool = False,
 ) -> str:
     """Build a crisp, zero-ambiguity translation task specification for GemLatch."""
     use_lb = bool(line_break_instructions)
@@ -509,6 +515,13 @@ def _build_task_prompt(
         if glossary:
             gloss_lines = "\n".join(f"- {k} => {v}" for k, v in glossary.items())
             parts.append(f"GLOSSARY:\n{gloss_lines}\n")
+        if extract_glossary:
+            parts.append(
+                "GLOSSARY EXTRACTION:\n"
+                "If new proper nouns (Person/Location/Org/Item/Skill/Creature) appear in this batch, "
+                "append <<<NEW_TERMS_START>>> ... <<<NEW_TERMS_END>>> after the translation block with "
+                "lines `Category\\tOriginal\\tTranslation` (omit if none).\n"
+            )
     else:
         header = (
             f"Continue translating manga dialogue into {target_lang} using the EXACT same style, glossary, "
@@ -519,6 +532,13 @@ def _build_task_prompt(
             f"Do NOT echo the task JSON or call `report_task_done`. Put ONLY the translated TSV strictly between `{_START_MARKER}` and `{_END_MARKER}` in your final assistant message.\n"
         )
         parts = [header]
+        if glossary:
+            gloss_lines = "\n".join(f"- {k} => {v}" for k, v in glossary.items())
+            parts.append(f"GLOSSARY:\n{gloss_lines}\n")
+        if extract_glossary:
+            parts.append(
+                "Continue outputting <<<NEW_TERMS_START>>> ... <<<NEW_TERMS_END>>> with `Category\\tOriginal\\tTranslation` for any new proper nouns.\n"
+            )
     parts.append(f"SOURCE TSV TO TRANSLATE:\n{batch['tsv']}\n")
     return "\n".join(parts)
 
@@ -904,6 +924,10 @@ def translate_via_gemlatch(
     multimodal_max_size: int = 1280,
     delete_old_chat: bool = True,
     batch_pages: Optional[int] = None,
+    glossary_file: Optional[str] = None,
+    extract_glossary: Optional[bool] = None,
+    save_glossary: bool = False,
+    save_glossary_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """Translate a Compact TSV manifest end-to-end via GemLatch with missing-line retries.
 
@@ -925,7 +949,24 @@ def translate_via_gemlatch(
     cfg_lb_enabled, cfg_lb_prompt = _load_semantic_linebreak_config(repo_root)
     use_semantic_lb = cfg_lb_enabled if semantic_linebreak is None else bool(semantic_linebreak)
     lb_instructions = cfg_lb_prompt if use_semantic_lb else ""
-    glossary = project.get("glossary") if isinstance(project.get("glossary"), dict) else {}
+    extra_glossary = project.get("glossary") if isinstance(project.get("glossary"), dict) else {}
+    use_extract_glossary = (
+        load_extract_glossary_default(repo_root) if extract_glossary is None else bool(extract_glossary)
+    )
+    session_glossary = SessionGlossary()
+    session_glossary.load_initial(glossary_file, repo_root=repo_root, extra_flat=extra_glossary)
+
+    def _batch_source_texts(b_obj: dict[str, Any]) -> list[str]:
+        texts: list[str] = []
+        for _did, t in (b_obj.get("dedup_entries") or {}).items():
+            texts.append(str(t or ""))
+        for _pidx, rows in (b_obj.get("pages") or {}).items():
+            for _rid, t in rows:
+                texts.append(str(t or ""))
+        return texts
+
+    extracted_terms_count = 0
+    saved_glossary_path = ""
     if batch_pages is not None and int(batch_pages) > 0:
         pages_per_batch = int(batch_pages)
         entries = manifest_data.get("entries") or {}
@@ -1026,232 +1067,69 @@ def translate_via_gemlatch(
 
     refresh_interval = max(0, int(prompt_refresh_every))
     active_chat_url: Optional[str] = None
-    for batch_idx, batch in enumerate(batches, start=1):
-        include_guidelines = (
-            batch_idx == 1
-            or (refresh_interval > 0 and (batch_idx - 1) % refresh_interval == 0)
-        )
-        task_text = _build_task_prompt(
-            batch,
-            target_lang=target_lang,
-            prompt_instructions=prompt_instructions,
-            glossary=glossary,
-            batch_index=batch_idx,
-            total_batches=len(batches),
-            is_retry=False,
-            include_guidelines=include_guidelines,
-            line_break_instructions=lb_instructions,
-            multimodal=bool(multimodal and batch.get("pages")),
-        )
-        with tempfile.TemporaryDirectory(prefix="mt_mm_") as mm_dir:
-            batch_attachments = (
-                _prepare_batch_attachments(project, batch, Path(mm_dir), max_size=multimodal_max_size)
-                if multimodal
-                else []
+    try:
+        for batch_idx, batch in enumerate(batches, start=1):
+            include_guidelines = (
+                batch_idx == 1
+                or (refresh_interval > 0 and (batch_idx - 1) % refresh_interval == 0)
             )
-            append_gemlatch_log(
-                log_path,
-                {
-                    "event": "batch_request",
-                    "batch": batch_idx,
-                    "attempt": 0,
-                    "pages": sorted(batch.get("pages", {}).keys()),
-                    "region_count": batch.get("region_count", 0),
-                    "continue_chat": bool(batch_idx > 1),
-                    "include_guidelines": bool(include_guidelines),
-                    "prompt_chars": len(task_text),
-                    "attachments": len(batch_attachments),
-                },
+            batch_glossary = session_glossary.match_for_texts(_batch_source_texts(batch))
+            task_text = _build_task_prompt(
+                batch,
+                target_lang=target_lang,
+                prompt_instructions=prompt_instructions,
+                glossary=batch_glossary,
+                batch_index=batch_idx,
+                total_batches=len(batches),
+                is_retry=False,
+                include_guidelines=include_guidelines,
+                line_break_instructions=lb_instructions,
+                multimodal=bool(multimodal and batch.get("pages")),
+                extract_glossary=use_extract_glossary,
             )
-            try:
-                report = _invoke_gemlatch(
-                    binary,
-                    task_text,
-                    port=port,
-                    cdp_port=cdp_port,
-                    timeout_sec=timeout_sec,
-                    continue_chat=(batch_idx > 1),
-                    mention=mention,
-                    web_model=web_model,
-                    ui_mode=ui_mode,
-                    attach_files=batch_attachments or None,
-                    delete_old_chat_url=(active_chat_url if (delete_old_chat and batch_idx == 1) else None),
-                )
-                if isinstance(report, dict) and report.get("chat_url"):
-                    active_chat_url = str(report["chat_url"])
-            except GemlatchError as exc:
-                append_gemlatch_log(
-                    log_path,
-                    {
-                        "event": "batch_error",
-                        "batch": batch_idx,
-                        "attempt": 0,
-                        "exit_code": exc.exit_code,
-                        "error": exc.error,
-                        "message": str(exc)[:500],
-                    },
-                )
-                if isinstance(exc.details, dict):
-                    rep = exc.details.get("report")
-                    if isinstance(rep, dict) and rep.get("chat_url"):
-                        active_chat_url = str(rep["chat_url"])
-                if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
-                    raise
-                report = {"summary": str(exc)}
-
-        block = extract_translation_block(report)
-        batch_patch = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
-        _merge_patch(combined_patch, batch_patch)
-
-        missing_info = find_missing_entries(batch, batch_patch)
-        retry_round = 0
-        last_refusal = (not block) and _is_moderation_refusal(report)
-        append_gemlatch_log(
-            log_path,
-            {
-                "event": "batch_response",
-                "batch": batch_idx,
-                "attempt": 0,
-                "has_block": bool(block),
-                "missing_count": missing_info["missing_count"],
-                "refusal": last_refusal,
-                "chat_url": report.get("chat_url") if isinstance(report, dict) else None,
-                "reply_excerpt": str(report.get("summary") or "")[:600] if isinstance(report, dict) else "",
-            },
-        )
-        batch_pages_dict = batch.get("pages") or {}
-        if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0:
-            missing_pairs = {(int(p[0]), int(p[1])) for p in (missing_info.get("missing_regions") or [])}
-            fallback_pages = [pidx for pidx in sorted(batch_pages_dict.keys()) if any((pidx, int(rid)) in missing_pairs for rid, _ in batch_pages_dict[pidx])]
-            if fallback_pages:
-                append_gemlatch_log(
-                    log_path,
-                    {
-                        "event": "batch_fallback_to_single_page",
-                        "batch": batch_idx,
-                        "batch_pages": sorted(batch_pages_dict.keys()),
-                        "fallback_pages": fallback_pages,
-                        "refusal": last_refusal,
-                    },
-                )
-                print(
-                    f"[batch {batch_idx}/{len(batches)}] fallback to single-page retry for {fallback_pages}",
-                    file=sys.stderr,
-                )
-                for fpidx in fallback_pages:
-                    f_rows = batch_pages_dict[fpidx]
-                    f_lines = (batch.get("page_line_counts") or {}).get(fpidx) if batch.get("page_line_counts") else None
-                    f_batch = _make_batch_obj({}, {fpidx: f_rows}, page_line_counts={fpidx: f_lines} if f_lines else None)
-                    f_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
-                    existing_fp = (batch_patch.get("pages") or {}).get(fpidx)
-                    if existing_fp:
-                        f_patch["pages"][fpidx] = dict(existing_fp)
-                    f_missing = find_missing_entries(f_batch, f_patch)
-                    f_refusal = last_refusal
-                    f_attempts = max(1, int(max_retries))
-                    for f_attempt in range(1, f_attempts + 1):
-                        if f_missing["missing_count"] == 0:
-                            break
-                        f_sub = _build_subset_batch(f_batch, f_missing) if f_attempt > 1 else f_batch
-                        f_task = _build_task_prompt(
-                            f_sub,
-                            target_lang=target_lang,
-                            prompt_instructions=prompt_instructions,
-                            glossary=glossary,
-                            batch_index=batch_idx,
-                            total_batches=len(batches),
-                            is_retry=True,
-                            include_guidelines=True,
-                            line_break_instructions=lb_instructions,
-                        )
-                        try:
-                            f_report = _invoke_gemlatch(
-                                binary,
-                                f_task,
-                                port=port,
-                                cdp_port=cdp_port,
-                                timeout_sec=timeout_sec,
-                                continue_chat=False,
-                                mention=mention,
-                                web_model=web_model,
-                                ui_mode=ui_mode,
-                                delete_old_chat_url=(active_chat_url if delete_old_chat else None),
-                            )
-                            if isinstance(f_report, dict) and f_report.get("chat_url"):
-                                active_chat_url = str(f_report["chat_url"])
-                        except GemlatchError as exc:
-                            if isinstance(exc.details, dict):
-                                rep = exc.details.get("report")
-                                if isinstance(rep, dict) and rep.get("chat_url"):
-                                    active_chat_url = str(rep["chat_url"])
-                            if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
-                                raise
-                            f_refusal = f_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
-                            continue
-                        f_block = extract_translation_block(f_report)
-                        if (not f_block) and _is_moderation_refusal(f_report):
-                            f_refusal = True
-                            continue
-                        f_p = parse_patch_text(f_block) if f_block else {"dedup": {}, "pages": {}}
-                        _merge_patch(f_patch, f_p)
-                        _merge_patch(batch_patch, f_p)
-                        _merge_patch(combined_patch, f_p)
-                        f_missing = find_missing_entries(f_batch, f_patch)
-                    if f_missing["missing_count"] == len(f_rows) and not (f_patch.get("pages") or {}).get(fpidx) and skip_on_refusal:
-                        reason = "moderation_refusal" if f_refusal else "no_translation_returned"
-                        _record_skipped_batch(batch_idx, f_batch, f"{reason} (after {f_attempts} retries)")
-                missing_info = find_missing_entries(batch, batch_patch)
-        else:
-            while missing_info["missing_count"] > 0 and retry_round < max(0, int(max_retries)):
-                retry_round += 1
-                subset_batch = _build_subset_batch(batch, missing_info)
-                retry_task = _build_task_prompt(
-                    subset_batch,
-                    target_lang=target_lang,
-                    prompt_instructions=prompt_instructions,
-                    glossary=glossary,
-                    batch_index=batch_idx,
-                    total_batches=len(batches),
-                    is_retry=True,
-                    include_guidelines=True,
-                    line_break_instructions=lb_instructions,
+            with tempfile.TemporaryDirectory(prefix="mt_mm_") as mm_dir:
+                batch_attachments = (
+                    _prepare_batch_attachments(project, batch, Path(mm_dir), max_size=multimodal_max_size)
+                    if multimodal
+                    else []
                 )
                 append_gemlatch_log(
                     log_path,
                     {
                         "event": "batch_request",
                         "batch": batch_idx,
-                        "attempt": retry_round,
-                        "pages": sorted(subset_batch.get("pages", {}).keys()),
-                        "region_count": subset_batch.get("region_count", 0),
-                        "continue_chat": False,
-                        "include_guidelines": True,
-                        "prompt_chars": len(retry_task),
-                        "delete_old_chat_url": active_chat_url if delete_old_chat else None,
+                        "attempt": 0,
+                        "pages": sorted(batch.get("pages", {}).keys()),
+                        "region_count": batch.get("region_count", 0),
+                        "continue_chat": bool(batch_idx > 1),
+                        "include_guidelines": bool(include_guidelines),
+                        "prompt_chars": len(task_text),
+                        "attachments": len(batch_attachments),
                     },
                 )
                 try:
-                    retry_report = _invoke_gemlatch(
+                    report = _invoke_gemlatch(
                         binary,
-                        retry_task,
+                        task_text,
                         port=port,
                         cdp_port=cdp_port,
                         timeout_sec=timeout_sec,
-                        continue_chat=False,
+                        continue_chat=(batch_idx > 1),
                         mention=mention,
                         web_model=web_model,
                         ui_mode=ui_mode,
-                        delete_old_chat_url=(active_chat_url if delete_old_chat else None),
+                        attach_files=batch_attachments or None,
+                        delete_old_chat_url=(active_chat_url if (delete_old_chat and batch_idx == 1) else None),
                     )
-                    if isinstance(retry_report, dict) and retry_report.get("chat_url"):
-                        active_chat_url = str(retry_report["chat_url"])
+                    if isinstance(report, dict) and report.get("chat_url"):
+                        active_chat_url = str(report["chat_url"])
                 except GemlatchError as exc:
                     append_gemlatch_log(
                         log_path,
                         {
                             "event": "batch_error",
                             "batch": batch_idx,
-                            "attempt": retry_round,
+                            "attempt": 0,
                             "exit_code": exc.exit_code,
                             "error": exc.error,
                             "message": str(exc)[:500],
@@ -1263,75 +1141,261 @@ def translate_via_gemlatch(
                             active_chat_url = str(rep["chat_url"])
                     if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
                         raise
+                    report = {"summary": str(exc)}
+
+            if use_extract_glossary:
+                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
+
+            block = extract_translation_block(report)
+            batch_patch = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
+            _merge_patch(combined_patch, batch_patch)
+
+            missing_info = find_missing_entries(batch, batch_patch)
+            retry_round = 0
+            last_refusal = (not block) and _is_moderation_refusal(report)
+            append_gemlatch_log(
+                log_path,
+                {
+                    "event": "batch_response",
+                    "batch": batch_idx,
+                    "attempt": 0,
+                    "has_block": bool(block),
+                    "missing_count": missing_info["missing_count"],
+                    "refusal": last_refusal,
+                    "chat_url": report.get("chat_url") if isinstance(report, dict) else None,
+                    "reply_excerpt": str(report.get("summary") or "")[:600] if isinstance(report, dict) else "",
+                },
+            )
+            batch_pages_dict = batch.get("pages") or {}
+            if len(batch_pages_dict) > 1 and missing_info["missing_count"] > 0:
+                missing_pairs = {(int(p[0]), int(p[1])) for p in (missing_info.get("missing_regions") or [])}
+                fallback_pages = [pidx for pidx in sorted(batch_pages_dict.keys()) if any((pidx, int(rid)) in missing_pairs for rid, _ in batch_pages_dict[pidx])]
+                if fallback_pages:
+                    append_gemlatch_log(
+                        log_path,
+                        {
+                            "event": "batch_fallback_to_single_page",
+                            "batch": batch_idx,
+                            "batch_pages": sorted(batch_pages_dict.keys()),
+                            "fallback_pages": fallback_pages,
+                            "refusal": last_refusal,
+                        },
+                    )
                     print(
-                        f"[batch {batch_idx}/{len(batches)}] retry {retry_round}/{max(0, int(max_retries))} failed: {exc}",
+                        f"[batch {batch_idx}/{len(batches)}] fallback to single-page retry for {fallback_pages}",
                         file=sys.stderr,
                     )
-                    last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
-                    continue
-                retry_block = extract_translation_block(retry_report)
-                retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
-                if retry_refusal:
-                    last_refusal = True
-                    print(
-                        f"[batch {batch_idx}/{len(batches)}] retry {retry_round}/{max(0, int(max_retries))} hit moderation refusal",
-                        file=sys.stderr,
+                    for fpidx in fallback_pages:
+                        f_rows = batch_pages_dict[fpidx]
+                        f_lines = (batch.get("page_line_counts") or {}).get(fpidx) if batch.get("page_line_counts") else None
+                        f_batch = _make_batch_obj({}, {fpidx: f_rows}, page_line_counts={fpidx: f_lines} if f_lines else None)
+                        f_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
+                        existing_fp = (batch_patch.get("pages") or {}).get(fpidx)
+                        if existing_fp:
+                            f_patch["pages"][fpidx] = dict(existing_fp)
+                        f_missing = find_missing_entries(f_batch, f_patch)
+                        f_refusal = last_refusal
+                        f_attempts = max(1, int(max_retries))
+                        for f_attempt in range(1, f_attempts + 1):
+                            if f_missing["missing_count"] == 0:
+                                break
+                            f_sub = _build_subset_batch(f_batch, f_missing) if f_attempt > 1 else f_batch
+                            f_glossary = session_glossary.match_for_texts(_batch_source_texts(f_sub))
+                            f_task = _build_task_prompt(
+                                f_sub,
+                                target_lang=target_lang,
+                                prompt_instructions=prompt_instructions,
+                                glossary=f_glossary,
+                                batch_index=batch_idx,
+                                total_batches=len(batches),
+                                is_retry=True,
+                                include_guidelines=True,
+                                line_break_instructions=lb_instructions,
+                                extract_glossary=use_extract_glossary,
+                            )
+                            try:
+                                f_report = _invoke_gemlatch(
+                                    binary,
+                                    f_task,
+                                    port=port,
+                                    cdp_port=cdp_port,
+                                    timeout_sec=timeout_sec,
+                                    continue_chat=False,
+                                    mention=mention,
+                                    web_model=web_model,
+                                    ui_mode=ui_mode,
+                                    delete_old_chat_url=(active_chat_url if delete_old_chat else None),
+                                )
+                                if isinstance(f_report, dict) and f_report.get("chat_url"):
+                                    active_chat_url = str(f_report["chat_url"])
+                            except GemlatchError as exc:
+                                if isinstance(exc.details, dict):
+                                    rep = exc.details.get("report")
+                                    if isinstance(rep, dict) and rep.get("chat_url"):
+                                        active_chat_url = str(rep["chat_url"])
+                                if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
+                                    raise
+                                f_refusal = f_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
+                                continue
+                            if use_extract_glossary:
+                                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(f_report))
+                            f_block = extract_translation_block(f_report)
+                            if (not f_block) and _is_moderation_refusal(f_report):
+                                f_refusal = True
+                                continue
+                            f_p = parse_patch_text(f_block) if f_block else {"dedup": {}, "pages": {}}
+                            _merge_patch(f_patch, f_p)
+                            _merge_patch(batch_patch, f_p)
+                            _merge_patch(combined_patch, f_p)
+                            f_missing = find_missing_entries(f_batch, f_patch)
+                        if f_missing["missing_count"] == len(f_rows) and not (f_patch.get("pages") or {}).get(fpidx) and skip_on_refusal:
+                            reason = "moderation_refusal" if f_refusal else "no_translation_returned"
+                            _record_skipped_batch(batch_idx, f_batch, f"{reason} (after {f_attempts} retries)")
+                    missing_info = find_missing_entries(batch, batch_patch)
+            else:
+                while missing_info["missing_count"] > 0 and retry_round < max(0, int(max_retries)):
+                    retry_round += 1
+                    subset_batch = _build_subset_batch(batch, missing_info)
+                    retry_glossary = session_glossary.match_for_texts(_batch_source_texts(subset_batch))
+                    retry_task = _build_task_prompt(
+                        subset_batch,
+                        target_lang=target_lang,
+                        prompt_instructions=prompt_instructions,
+                        glossary=retry_glossary,
+                        batch_index=batch_idx,
+                        total_batches=len(batches),
+                        is_retry=True,
+                        include_guidelines=True,
+                        line_break_instructions=lb_instructions,
+                        extract_glossary=use_extract_glossary,
                     )
+                    append_gemlatch_log(
+                        log_path,
+                        {
+                            "event": "batch_request",
+                            "batch": batch_idx,
+                            "attempt": retry_round,
+                            "pages": sorted(subset_batch.get("pages", {}).keys()),
+                            "region_count": subset_batch.get("region_count", 0),
+                            "continue_chat": False,
+                            "include_guidelines": True,
+                            "prompt_chars": len(retry_task),
+                            "delete_old_chat_url": active_chat_url if delete_old_chat else None,
+                        },
+                    )
+                    try:
+                        retry_report = _invoke_gemlatch(
+                            binary,
+                            retry_task,
+                            port=port,
+                            cdp_port=cdp_port,
+                            timeout_sec=timeout_sec,
+                            continue_chat=False,
+                            mention=mention,
+                            web_model=web_model,
+                            ui_mode=ui_mode,
+                            delete_old_chat_url=(active_chat_url if delete_old_chat else None),
+                        )
+                        if isinstance(retry_report, dict) and retry_report.get("chat_url"):
+                            active_chat_url = str(retry_report["chat_url"])
+                    except GemlatchError as exc:
+                        append_gemlatch_log(
+                            log_path,
+                            {
+                                "event": "batch_error",
+                                "batch": batch_idx,
+                                "attempt": retry_round,
+                                "exit_code": exc.exit_code,
+                                "error": exc.error,
+                                "message": str(exc)[:500],
+                            },
+                        )
+                        if isinstance(exc.details, dict):
+                            rep = exc.details.get("report")
+                            if isinstance(rep, dict) and rep.get("chat_url"):
+                                active_chat_url = str(rep["chat_url"])
+                        if not skip_on_refusal or exc.exit_code in _HARD_FATAL_EXIT_CODES:
+                            raise
+                        print(
+                            f"[batch {batch_idx}/{len(batches)}] retry {retry_round}/{max(0, int(max_retries))} failed: {exc}",
+                            file=sys.stderr,
+                        )
+                        last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
+                        continue
+                    if use_extract_glossary:
+                        extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(retry_report))
+                    retry_block = extract_translation_block(retry_report)
+                    retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
+                    if retry_refusal:
+                        last_refusal = True
+                        print(
+                            f"[batch {batch_idx}/{len(batches)}] retry {retry_round}/{max(0, int(max_retries))} hit moderation refusal",
+                            file=sys.stderr,
+                        )
+                        append_gemlatch_log(
+                            log_path,
+                            {
+                                "event": "batch_response",
+                                "batch": batch_idx,
+                                "attempt": retry_round,
+                                "has_block": False,
+                                "missing_count": missing_info["missing_count"],
+                                "refusal": True,
+                                "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
+                                "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
+                            },
+                        )
+                        continue
+                    retry_patch = parse_patch_text(retry_block) if retry_block else {"dedup": {}, "pages": {}}
+                    _merge_patch(combined_patch, retry_patch)
+                    _merge_patch(batch_patch, retry_patch)
+                    missing_info = find_missing_entries(batch, batch_patch)
                     append_gemlatch_log(
                         log_path,
                         {
                             "event": "batch_response",
                             "batch": batch_idx,
                             "attempt": retry_round,
-                            "has_block": False,
+                            "has_block": bool(retry_block),
                             "missing_count": missing_info["missing_count"],
-                            "refusal": True,
+                            "refusal": False,
                             "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
                             "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
                         },
                     )
-                    continue
-                retry_patch = parse_patch_text(retry_block) if retry_block else {"dedup": {}, "pages": {}}
-                _merge_patch(combined_patch, retry_patch)
-                _merge_patch(batch_patch, retry_patch)
-                missing_info = find_missing_entries(batch, batch_patch)
-                append_gemlatch_log(
-                    log_path,
-                    {
-                        "event": "batch_response",
-                        "batch": batch_idx,
-                        "attempt": retry_round,
-                        "has_block": bool(retry_block),
-                        "missing_count": missing_info["missing_count"],
-                        "refusal": False,
-                        "chat_url": retry_report.get("chat_url") if isinstance(retry_report, dict) else None,
-                        "reply_excerpt": str(retry_report.get("summary") or "")[:600] if isinstance(retry_report, dict) else "",
-                    },
-                )
 
-        if (
-            skip_on_refusal
-            and missing_info["missing_count"] == batch.get("region_count", 0)
-            and batch.get("region_count", 0) > 0
-            and not batch_patch.get("dedup")
-            and not any(batch_patch.get("pages", {}).values())
-        ):
-            reason = "moderation_refusal" if last_refusal else "no_translation_returned"
-            _record_skipped_batch(batch_idx, batch, f"{reason} (after {retry_round} retries)")
-            continue
+            if (
+                skip_on_refusal
+                and missing_info["missing_count"] == batch.get("region_count", 0)
+                and batch.get("region_count", 0) > 0
+                and not batch_patch.get("dedup")
+                and not any(batch_patch.get("pages", {}).values())
+            ):
+                reason = "moderation_refusal" if last_refusal else "no_translation_returned"
+                _record_skipped_batch(batch_idx, batch, f"{reason} (after {retry_round} retries)")
+                continue
 
-        final_missing_dedup.extend(missing_info["missing_dedup"])
-        final_missing_regions.extend(missing_info["missing_regions"])
+            final_missing_dedup.extend(missing_info["missing_dedup"])
+            final_missing_regions.extend(missing_info["missing_regions"])
 
-        if callable(on_batch_done):
-            on_batch_done(batch_idx, len(batches), batch_patch, missing_info)
+            if callable(on_batch_done):
+                on_batch_done(batch_idx, len(batches), batch_patch, missing_info)
 
-    if delete_old_chat and active_chat_url:
-        deleted_final = _delete_cdp_gemini_chat(cdp_port, active_chat_url)
-        append_gemlatch_log(
-            log_path,
-            {"event": "final_chat_cleanup", "chat_url": active_chat_url, "deleted": deleted_final},
-        )
+        if delete_old_chat and active_chat_url:
+            deleted_final = _delete_cdp_gemini_chat(cdp_port, active_chat_url)
+            append_gemlatch_log(
+                log_path,
+                {"event": "final_chat_cleanup", "chat_url": active_chat_url, "deleted": deleted_final},
+            )
+    finally:
+        if save_glossary and session_glossary.count() > 0:
+            default_name = save_glossary_name or str(project.get("name") or "session_glossary")
+            try:
+                saved_path = session_glossary.save_to(default_name, repo_root=repo_root)
+                saved_glossary_path = str(saved_path)
+            except Exception:
+                saved_glossary_path = ""
+        session_glossary.clear()
 
     translated_regions = sum(len(v) for v in combined_patch["pages"].values())
     append_gemlatch_log(
@@ -1343,6 +1407,8 @@ def translate_via_gemlatch(
             "translated_regions": translated_regions,
             "missing_count": len(final_missing_dedup) + len(final_missing_regions),
             "skipped_batches": len(skipped_batches),
+            "extracted_terms_count": extracted_terms_count,
+            "saved_glossary_path": saved_glossary_path,
         },
     )
     return {
@@ -1356,6 +1422,8 @@ def translate_via_gemlatch(
             "missing_count": len(final_missing_dedup) + len(final_missing_regions),
         },
         "skipped_batches": skipped_batches,
+        "extracted_terms_count": extracted_terms_count,
+        "saved_glossary_path": saved_glossary_path,
         "log_file": str(log_path) if log_path else "",
         "patch": combined_patch,
         "tsv": _format_combined_tsv(combined_patch),

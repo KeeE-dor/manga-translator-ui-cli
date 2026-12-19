@@ -1,293 +1,112 @@
-<div align="center">
+# cli-anything-manga-translator
 
-<img src="doc/images/主页.png" width="360" style="max-width: 100%; height: auto;" alt="Manga Translator UI 主界面">
+> 基于 [hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui)（MTU）深度改造而来的 **Agent-Native 漫画翻译 CLI 套件 + 桌面端零侵入增强版**。
 
-
-**一键翻译所有主流漫画图片中的文字** — 检测 → OCR → 翻译 → 消字 → 嵌字，内置完整富文本编辑器
-
-[![在线 Wiki](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%20Wiki-%E9%98%85%E8%AF%BB%E6%96%87%E6%A1%A3-4C8BF5?style=for-the-badge)](https://hgmzhn.github.io/manga-translator-ui/zh/)
-[![下载](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-%E5%AE%89%E8%A3%85%E5%8C%85-2EA043?style=for-the-badge)](https://github.com/hgmzhn/manga-translator-ui/releases)
-[![反馈](https://img.shields.io/badge/%E5%8F%8D%E9%A6%88-%E6%8F%90%E4%BA%A4%20Issue-D73A49?style=for-the-badge)](https://github.com/hgmzhn/manga-translator-ui/issues)
-
-[![基于](https://img.shields.io/badge/%E5%9F%BA%E4%BA%8E-manga--image--translator-green)](https://github.com/zyddnys/manga-image-translator)
-[![DeepWiki文档](https://img.shields.io/badge/DeepWiki-%E5%9C%A8%E7%BA%BF%E6%96%87%E6%A1%A3-blue)](https://deepwiki.com/hgmzhn/manga-translator-ui)
-[![许可证](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0-red)](LICENSE.txt)
-
-[![模型](https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B-Real--CUGAN-orange)](https://github.com/bilibili/ailab)
-[![模型](https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B-MangaJaNai-orange)](https://github.com/the-database/MangaJaNai)
-[![模型](https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B-YSG-orange)](https://github.com/lhj5426/YSG)
-[![模型](https://img.shields.io/badge/Model-MangaLens%20Bubble%20Segmentation-orange?logo=huggingface)](https://huggingface.co/huyvux3005/manga109-segmentation-bubble)
-[![OCR](https://img.shields.io/badge/OCR-PaddleOCR-blue)](https://github.com/PaddlePaddle/PaddleOCR)
-[![OCR](https://img.shields.io/badge/OCR-MangaOCR-blue)](https://github.com/kha-white/manga-ocr)
-[![OCR](https://img.shields.io/badge/OCR-PaddleOCR--VL--1.5-blue)](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5)
-
-**语言 / Language**: 简体中文 | [English](README_EN.md)
-
-</div>
-
-**💬 QQ 交流群：1079089991（群密码：`kP9#mB2!vR5*sL1`）**
-
-欢迎**开发者**提交 **PR**，共同改进项目；如果不确定改动是否符合项目方向，或希望先讨论实现方案，可以先提交 Issue 说明想法。提交前请阅读 **[PR 贡献规范](https://hgmzhn.github.io/manga-translator-ui/zh/community/contributing)**。
-
-使用过程中遇到任何问题，也欢迎 **[提交 Issue](https://github.com/hgmzhn/manga-translator-ui/issues)**，并尽量附上运行环境、复现步骤、日志或截图，方便快速定位。
-
-如果这个工具帮到了你，欢迎 **[打赏作者](#support-author)**！你的支持是持续维护的最大动力，**感谢**各位**老板**！
-
-**🔗 友情链接：[MTU-JSON-GUI](https://github.com/charlespfan/mtu-json-gui)**：专为 [Manga Translator UI](https://github.com/hgmzhn/manga-translator-ui) 打造的 Web 端可视化嵌字工具。除了文本替换，还内置几何排版引擎，可通过算法自动处理日漫排版中的对齐、间距与透视问题。
+本项目在不破坏上游 MTU 引擎能力的前提下，将其封装为可供 AI Agent（Antigravity、WorkBuddy、Claude Code、Cursor 等）一键驱动的低 Token 命令行工具 `cli-anything-manga-translator`，同时在桌面端 Qt UI 中通过零侵入插件补充了大量高频实战功能。
 
 ---
 
-## 📸 效果展示
+## 基于 MTU 做了哪些改造？
 
-<div align="center">
+### 1. Agent 原生 CLI 与三阶段页级并发流水线（`agent-harness/`）
+- **GPU 车道 ⇄ 翻译车道并行**：常驻单进程 GPU Worker 整本只加载一次检测/OCR/LaMa 模型，严格单线程独占显存防 OOM；提取完第一批立刻送翻，在等待翻译的空档继续提取后续页，**每翻完一页优先渲染成图到 `<漫画目录>/Chinese/`**。
+- **超低 Token Compact TSV 协议**：软件本地负责 GPU 检测、OCR、掩膜提取、修图与渲染，仅将极简 TSV 文本外包给翻译模型（支持跨页 `#D` 去重、增量译文缓存复用、自动跳过纯标点）。
+- **多通道外包翻译**：
+  - `--via gemlatch`（默认）：通过 [GemLatch](https://github.com/DicSeek/gemlatch) 将翻译外包给 Gemini Web，主 Agent 等待期消耗极低 Token；
+  - `--via cmd`：对接任意外部脚本 / DeepSeek / OpenAI 兼容 API / 本地 Ollama / Sakura 模型；
+  - `--via builtin`：直接调用 `config/config.json` 内置翻译器。
+- **自定义多页分批 + 遇风控自动降级逐页**：
+  - 默认每批合并 **5 页**发送（`--batch-pages 5`，可自定义）；
+  - 若某批触发审核/风控、漏行或非致命失败，先保底保存并渲染已成功的页，其余页**自动降级为一页一页单独发送**；
+  - 单页独立重试次数默认 **3 次**（`--max-retries 3`，可自定义），每次重试自动**新开干净会话 + 重发完整提示词/术语表/`[BR]` 断行规则**；重试耗尽后自动跳过该页（不渲染日文/白框图）继续处理整本。
+- **自动清理浏览器旧标签页与旧会话**：每次新开会话以及整本翻译结束时，通过 Chrome/Edge CDP 精准删除本次任务创建的 Gemini 侧边栏会话并关闭旧标签页（`--delete-old-chat`，默认开启），绝不误删个人其他历史对话。
+- **实用细节拉满**：
+  - 自动译后清洗（OpenCC 简繁转换 + 去除句末多余句号）；
+  - 语义 `[BR]` 智能断行（自动跟随 `config.json` 与 `dict/system_prompt_line_break.yaml`）；
+  - 可选多模态视觉上下文（`--multimodal`，默认关闭；开启后附带 ≤1280px 压缩页图）；
+  - 全流程实时 JSONL 日志（`result/cli_pipeline_*.jsonl`、`result/cli_gemlatch_*.jsonl`、`result/cli_worker_*.log`）与天然断点续跑。
 
-<table>
-<tr>
-<td align="center"><b>翻译前</b></td>
-<td align="center"><b>翻译后</b></td>
-</tr>
-<tr>
-<td><img src="doc/images/20012.png" width="400" alt="翻译前"></td>
-<td><img src="doc/images/0012.png" width="400" alt="翻译后"></td>
-</tr>
-</table>
+### 2. 提示词与术语表 / 自动提取彻底解耦（CLI + 桌面端双端支持）
+- **提示词只读不写**：`dict/*.yaml` / `dict/*.json` 仅提供翻译规则（`system_prompt`），不再混入旧术语表，也绝不会被自动提取写脏。
+- **独立术语表目录**：统一存放在 `dict/glossaries/<名称>.yaml`（6 分类标准结构，已纳入 `.gitignore` 防止隐私泄露）。
+- **默认阅后即焚 + 可选保存/加载**：
+  - 开始翻译时可选加载某份独立术语表，不选则**默认为空**；
+  - 翻译中自动提取的新人名/专有名词仅在本次会话内存中跨批次共享，保证整本译名一致；
+  - 翻译结束后**默认自动销毁**；开启「保存术语表」开关（CLI `--save-glossary` / 桌面端开关）才会落盘保存。
 
-</div>
-
-### 🖥️ 程序界面
-
-<div align="center">
-
-<table>
-<tr>
-<td colspan="2" align="center"><b>可视化编辑器</b></td>
-</tr>
-<tr>
-<td colspan="2"><img src="doc/images/QQ20260811-044038.png" width="760" alt="可视化编辑器界面"></td>
-</tr>
-<tr>
-<td colspan="2" align="center"><b>参数设置</b></td>
-</tr>
-<tr>
-<td colspan="2"><img src="doc/images/QQ20260811-044012.png" width="760" alt="参数设置界面"></td>
-</tr>
-</table>
-
-</div>
+### 3. 桌面端 Qt UI 零侵入增强插件（`local_plugins/custom_enhancements.py`）
+- **输出到 `<原图目录>/Chinese/` 开关**：一键切换输出路径，并自动防止文件夹递归扫描套娃；
+- **常用字体 MRU 快捷菜单**：记录最近使用的字体（最多 10 个）并支持悬停实时预览，同时保留原生字体下拉框顺序；
+- **字体净化磁盘缓存**：缓存带 `[toolbox]` 方括号的字体解析结果，大幅加快启动速度；
+- **批量 6 属性样式复制粘贴**：在编辑器中 `Ctrl+C` / `Ctrl+V` 一键将字体、字号/颜色、描边颜色、描边宽度、行间距、字间距批量复制到多个文本框（支持单步撤销）；
+- **扩展本地 OCR 模型**：零侵入挂载 `hayai_ocr_v2_7`（FP16 加速优化）与 `baberu_ocr`；
+- **翻译主页独立术语表控制条**：与提示词解耦的术语表下拉框 + 保存开关 + 文件名输入框。
 
 ---
 
-## ✨ 核心功能
+## 快速开始
 
-### 翻译功能
+> 完整部署步骤、GemLatch v0.8.0 配置、全部参数速查与排障请查看：**[CLI_DEPLOYMENT_AND_USAGE.md](CLI_DEPLOYMENT_AND_USAGE.md)**
 
-- 🔍 **智能文本检测** - 自动识别漫画中的文字区域
-- 📝 **多语言 OCR** - 支持日语、中文、英语等多种语言
-- 🌐 **多种翻译引擎** - OpenAI、Gemini、Vertex、Sakura（含高质量模式）
-- 🎯 **高质量翻译** - 支持 GPT-4o、Gemini 多模态 AI 翻译
-- 📚 **自动提取术语** - AI 自动识别并积累专有名词，保持翻译一致性
-- 🎨 **AI 上色 / OCR / 渲染** - 支持多模态 AI 图像处理能力
-- 🔑 **API Key 轮换与冷却** - 多 Key 自动切换，降低限流影响
+### 1. 安装 CLI
 
-### 排版与富文本
+```powershell
+git clone https://github.com/KeeE-dor/cli-anything-manga-translator.git
+cd cli-anything-manga-translator
 
-- 🎈 **智能气泡排版** - 译文自动缩进气泡形状里面，支持智能气泡、智能缩放与严格边界三种模式，以及气泡内居中和根据气泡排版开关
-- ✂️ **中文语义断句** - 本地 HanLP 模型按语义决定换行点，模型缺失时自动回退普通换行
-- 🤖 **AI 智能断句** - 根据上下文自动优化换行，提升译文可读性
-- 🖋️ **横排 / 竖排自动判定** - 按文本方向选择合适的排版方式
-- 🧩 **富文本规则自动套用** - 按规则在输入文字时自动应用样式
-- 🔤 **字体管理** - 支持系统字体与 `fonts/` 自定义字体
-
-### 可视化编辑器
-
-- ✏️ **区域编辑** - 移动、旋转、变形文本框
-- 📐 **文本编辑** - 手动翻译，逐框调整字号、颜色、描边与间距
-- 🎨 **完整富文本** - 支持行内加粗、变色、描边、改字号、注音（Ruby）与竖排内横排（TCY），浮动编辑器支持预设和规则自动套用
-- 🖌️ **蒙版编辑** - 画笔工具、橡皮擦、仿制印章
-- 🔍 **原图对比** - 与原图双栏对比
-- 📏 **多选排版** - 对齐文本框并分布间距
-- ⏪ **撤销/重做** - 完整操作历史
-- ⌨️ **快捷键支持** - `A/D` 切换图片，`V` 切换选中文本框的横排/竖排，`1/2/3` 切换蒙版/画笔/印章页，`Q/W/E` 切换当前页的三个工具，`Ctrl+A` 全选文本框，`Ctrl+S` 保存工程数据，`Ctrl+Q` 导出图片，`Ctrl+Shift+R` 显示/关闭浮动富文本编辑器
-- 🖱️ **鼠标滚轮快捷键** - Ctrl+滚轮缩放文本框，Shift+滚轮调整画笔大小
-
-### 批量与自动化
-
-- 📦 **批量处理** - 一次处理整个文件夹
-- 🧰 **批量管理** - 按条件匹配区域，批量修改属性、替换文字或应用富文本样式；执行前预览命中结果，支持写回前备份与恢复
-- 📥 **PSD 导出** - 导出原图、修复图和文本分层，便于继续编辑
-- 🔄 **JSON / TXT 导入导出** - 导入、导出文本并支持写回
-- ⌨️ **命令行模式** - 适合批量处理和自动化脚本
-- 🌐 **Web UI** - 提供账号与配额管理
-- 🐳 **Docker 部署** - 支持容器化运行
-
-📖 [编辑器快捷键全表](https://hgmzhn.github.io/manga-translator-ui/zh/desktop/editor/shortcuts) ｜ [设置逐项说明](https://hgmzhn.github.io/manga-translator-ui/zh/reference/settings-index)
-
----
-
-## 🚀 快速开始
-
-> ⚠️ **Windows 用户请先安装运行库**：[Microsoft Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-
-### Windows
-
-#### 便携安装包（⭐ 推荐，支持更新）
-
-无需预装 Python。下载 [便携整合包](https://github.com/hgmzhn/manga-translator-ui/releases/tag/portable)，解压后运行 `Win-Install-or-Update.bat`，再双击 `Win-Start.bat` 启动；更新时在安装菜单选择 `[2] 更新`。 📖 [便携包安装详解](https://hgmzhn.github.io/manga-translator-ui/zh/install/windows-portable) ｜ [更新与版本切换](https://hgmzhn.github.io/manga-translator-ui/zh/install/update-and-version-switching)
-
-#### 下载发布便携包
-
-从 [GitHub Releases](https://github.com/hgmzhn/manga-translator-ui/releases) 下载对应版本，解压后双击 `Win-Start.bat`。GeForce 10 系必须使用 CUDA 12.6；RTX 50 系必须使用 CUDA 13.0，如不支持请更新 NVIDIA 驱动。包内已安装 Python 依赖和模型文件。 📖 [发行版下载说明](https://hgmzhn.github.io/manga-translator-ui/zh/install/release-download)
-
-
-#### 从源码运行（开发者）
-
-适用于需要修改代码的用户，按 [Windows 源码安装说明](https://hgmzhn.github.io/manga-translator-ui/zh/install/source-windows) 执行。
-
-### Linux / macOS
-
-Linux 和 macOS 共用同一套安装脚本：
-
-```bash
-mkdir -p ~/manga-translator-ui && cd ~/manga-translator-ui
-curl -L -O https://raw.githubusercontent.com/hgmzhn/manga-translator-ui/main/Unix-Install-or-Update.sh
-chmod +x Unix-Install-or-Update.sh && ./Unix-Install-or-Update.sh
+conda create -n manga-env python=3.12 -y
+conda activate manga-env
+pip install -r requirements.txt
+pip install -e ./agent-harness
 ```
 
-安装完成后启动：`./Unix-Start.sh`；更新代码和依赖：`./Unix-Install-or-Update.sh`。
+### 2. 一键并发翻译漫画
 
-Apple Silicon 使用 Metal/MPS；Linux 会自动选择 NVIDIA、AMD ROCm 或 CPU 依赖组。 📖 [Linux 与 macOS 安装](https://hgmzhn.github.io/manga-translator-ui/zh/install/linux-and-macos)
+```powershell
+# 默认：并发流水线、每批 5 页、遇风控降级逐页、单页重试 3 次、
+# 自动删旧会话/关旧标签页、译后清洗、语义 [BR] 断行、输出到 <漫画目录>/Chinese/
+cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
 
-### Docker 部署（实验性）
+# 开启自动提取术语（默认翻译完销毁）
+cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --extract-glossary --inpaint --preset chinese_png
 
-```bash
-docker run -d --name manga-translator -p 8000:8000 --restart unless-stopped -v manga-translator-models:/app/models -v manga-translator-fonts:/app/fonts -v manga-translator-dict:/app/dict -v manga-translator-config:/app/config -v manga-translator-server:/app/manga_translator/server/data -v manga-translator-logs:/app/logs -v manga-translator-result:/app/result hgmzhn/manga-translator:latest-cpu
+# 加载已有术语表并在结束后保存新提取的术语到 dict/glossaries/系列A.yaml
+cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --glossary "系列A" --extract-glossary --save-glossary --save-glossary-name "系列A"
+
+# 管理独立术语表
+cli-anything-manga-translator glossary list
+cli-anything-manga-translator glossary show "系列A"
+cli-anything-manga-translator glossary delete "系列A"
 ```
 
-命名卷会持久化模型、字体、词典、配置、账号数据、日志和翻译结果；删除容器不会删除这些数据。启动后访问 `http://localhost:8000`，需要 GPU 或自定义宿主机目录时参阅相关部署文档。 📖 [Docker 部署](https://hgmzhn.github.io/manga-translator-ui/zh/install/docker) ｜ [Web UI 启动与访问](https://hgmzhn.github.io/manga-translator-ui/zh/web/launch-and-access)
+### 3. 接入 AI Agent（Antigravity / WorkBuddy / Claude Code）
 
----
+将 `skills/cli-anything-manga-translator/SKILL.md` 复制到对应 Agent 的用户技能目录，重启或新开对话后直接对 Agent 说“帮我翻译 `<漫画目录>`”即可自动调用：
+- Antigravity：`%USERPROFILE%\.gemini\config\skills\cli-anything-manga-translator\SKILL.md`
+- WorkBuddy：`%USERPROFILE%\.workbuddy\skills\cli-anything-manga-translator\SKILL.md`
+- 通用 `.agents`：`%USERPROFILE%\.agents\skills\cli-anything-manga-translator\SKILL.md`
 
-## 📖 使用教程
+### 4. 运行单元测试
 
-### 🖥️ Qt 界面模式
-
-打开程序后，先选择源语言、目标语言和翻译器；使用在线翻译器时，请先填写 [API Key](https://hgmzhn.github.io/manga-translator-ui/zh/desktop/api-management/api-key-guide)。首次使用推荐 **高质量翻译 OpenAI** 或 **高质量翻译 Gemini**；如需单独管理 Google 官方 Key 和模型，也可以选择 **高质量翻译 Vertex**。
-
-设置输出目录，添加图片或文件夹，然后点击“开始翻译”即可。CPU 版本请先关闭“使用 GPU”。 📖 [第一次翻译（手把手）](https://hgmzhn.github.io/manga-translator-ui/zh/introduction/first-translation)
-
-### ⌨️ 命令行模式
-
-适合批量处理和自动化脚本。
-
-在项目根目录执行以下命令。依赖通过 `uv sync` 或安装脚本准备后，无需手动激活虚拟环境。
-
-```bash
-# Local 模式（推荐，命令行翻译）
-uv run --no-sync python -m manga_translator local -i manga.jpg
-
-# 或简写（默认 Local 模式）
-uv run --no-sync python -m manga_translator -i manga.jpg
-
-# 翻译整个文件夹
-uv run --no-sync python -m manga_translator local -i ./manga_folder/ -o ./output/
-
-# Web 服务器模式（带管理界面和 API）
-uv run --no-sync python -m manga_translator web --host 127.0.0.1 --port 8000 --use-gpu
-
-# 查看所有参数
-uv run --no-sync python -m manga_translator --help
+```powershell
+python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py -v
 ```
 
-📖 想了解命令行参数？[查看命令结构与参数](https://hgmzhn.github.io/manga-translator-ui/zh/cli/command-structure)
+---
 
-📋 想了解其他工作流程？[查看工作流程总览](https://hgmzhn.github.io/manga-translator-ui/zh/workflows/normal)
+## 目录说明
 
-⚙️ 想了解各项设置？[查看设置与参数说明](https://hgmzhn.github.io/manga-translator-ui/zh/reference/settings-index)
-
-🔍 出现错误？[查看故障排查](https://hgmzhn.github.io/manga-translator-ui/zh/troubleshooting/installation-and-startup)
+- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 69 项单元测试
+- `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
+- `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
+- `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册
+- 其余目录：来自上游 [manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) 的核心检测/OCR/修图/渲染与 Qt 桌面端源码
 
 ---
 
-## ⭐ Star 趋势
+## 致谢与协议
 
-<div align="center">
-
-<a href="https://www.star-history.com/?repos=hgmzhn%2Fmanga-translator-ui&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=hgmzhn/manga-translator-ui&type=date&theme=dark&legend=top-left&sealed_token=wJmi34JS3-ufiYKvCyzrANr-YuO12VxLmfwOZ7j3MUXhYUg-P8-wb9yOJ4U5AhPutbjbuoMya-DHcGHo6g9x-yUNIQldu--QrADIwtoFHbhaiKamXEvPZg" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=hgmzhn/manga-translator-ui&type=date&legend=top-left&sealed_token=wJmi34JS3-ufiYKvCyzrANr-YuO12VxLmfwOZ7j3MUXhYUg-P8-wb9yOJ4U5AhPutbjbuoMya-DHcGHo6g9x-yUNIQldu--QrADIwtoFHbhaiKamXEvPZg" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=hgmzhn/manga-translator-ui&type=date&legend=top-left&sealed_token=wJmi34JS3-ufiYKvCyzrANr-YuO12VxLmfwOZ7j3MUXhYUg-P8-wb9yOJ4U5AhPutbjbuoMya-DHcGHo6g9x-yUNIQldu--QrADIwtoFHbhaiKamXEvPZg" />
- </picture>
-</a>
-
-</div>
-
----
-
-## 🙏 致谢
-
-**核心引擎与参考项目**
-
-- [zyddnys/manga-image-translator](https://github.com/zyddnys/manga-image-translator) — 核心翻译引擎
-- [dmMaze/BallonsTranslator](https://github.com/dmMaze/BallonsTranslator) — 文本渲染实现参考
-- [charlespfan/mtu-json-gui](https://github.com/charlespfan/mtu-json-gui) — 富文本实现参考
-
-**模型与识别**
-
-- [bilibili/ailab](https://github.com/bilibili/ailab) — Real-CUGAN 超分辨率模型
-- [the-database/MangaJaNai](https://github.com/the-database/MangaJaNai) — MangaJaNai/IllustrationJaNai 超分辨率模型
-- [lhj5426/YSG](https://github.com/lhj5426/YSG) — 提供模型支持
-- [huyvux3005/manga109-segmentation-bubble](https://huggingface.co/huyvux3005/manga109-segmentation-bubble) — MangaLens Bubble Segmentation 气泡分割模型
-- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) — 提供 OCR 模型支持
-- [kha-white/manga-ocr](https://github.com/kha-white/manga-ocr) — MangaOCR 模型支持
-- [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5) — 官方 PaddleOCR-VL-1.5 模型页
-
-以及所有贡献者和用户的支持 ❤️
-
----
-
-<a id="support-author"></a>
-
-## ❤️ 支持作者
-
-如果这个项目对你有帮助，欢迎请作者喝杯奶茶 🧋
-
-<div align="center">
-
-<table>
-<tr>
-<td align="center" width="220"><img src="doc/images/mm_reward_qrcode_1765200960689.png" width="180" alt="微信赞赏码"><br><sub>💚 微信赞赏</sub></td>
-<td width="40"></td>
-<td align="center" width="220"><img src="doc/images/IMG_20251223_173711.jpg" width="180" alt="支付宝赞助码"><br><sub>💙 支付宝赞助</sub></td>
-</tr>
-</table>
-
-<sub>感谢你的支持 ✨</sub>
-
-</div>
-
----
-
-## 📝 许可证
-
-本项目代码基于 **GPL-3.0** 许可证开源。
-
-**模型协议声明**：本项目支持使用 MangaJaNai/IllustrationJaNai 模型进行图像超分辨率处理。这些模型权重文件采用 **CC BY-NC 4.0**（署名-非商业性使用 4.0 国际）协议，**仅供非商业用途使用**。模型来源：[MangaJaNai](https://github.com/the-database/MangaJaNai)。
-
----
-
-## ⚠️ 特别声明
-
-本项目仅提供技术演示与个人学习交流用途，不构成任何法律、商业或合规建议。
-你在安装、配置、调用和分发本项目相关功能时，应自行确认并持续遵守所在地法律法规、平台规则、内容来源许可及第三方服务条款。
-
-**免责与责任限制**
-
-- 使用本项目产生的一切行为与后果（包括但不限于内容处理、发布、传播、二次分发、商业化使用），均由使用者独立承担责任。
-- 你应自行确保输入内容、输出内容及数据来源具备合法授权，不得用于侵犯著作权、商标权、隐私权、肖像权等合法权益的场景。
-- 严禁将本项目用于任何违法违规用途，包括但不限于盗版传播、未授权批量抓取与搬运、绕过平台限制、诈骗、诽谤、侵害他人合法权益等行为。
-- 本项目依赖第三方模型、API、数据与库（含 OCR、翻译、超分模型等）；相关可用性、准确性、稳定性、费用、风控与合规要求由对应服务方负责，使用者需自行承担相应风险与成本。
-- 对于因使用或无法使用本项目导致的任何直接或间接损失（包括但不限于数据损失、业务中断、收益损失、账户风险、第三方索赔等），项目作者与贡献者在适用法律允许范围内不承担责任。
-- 若你将本项目用于团队或组织环境，应自行完成权限管理、日志审计、内容审核与合规评估，并建立必要的人工复核流程。
-
-请在使用前审慎评估风险；继续使用即视为你已阅读、理解并同意上述声明。
+- 上游核心项目：[hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui)
+- Web 委派网关：[DicSeek/gemlatch](https://github.com/DicSeek/gemlatch)
+- CLI 架构参考：[HKUDS/CLI-Anything](https://github.com/HKUDS/CLI-Anything)
+- 遵循上游项目的开源协议（详见 `LICENSE`）。

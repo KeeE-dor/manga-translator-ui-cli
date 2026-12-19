@@ -9,6 +9,7 @@
 - **自动加载默认提示词**（`dict/日漫翻译提示词.yaml`，如存在则自动提取 `system_prompt` 正文；可用 `--prompt-file` 覆盖或传 `""` 禁用）
 - **自动译后清洗**（OpenCC 简繁转换 + 去句末句号）与**语义 `[BR]` 断行**
 - **可选多模态视觉上下文**（`--multimodal`，默认关闭；开启后附加压缩至 ≤1280px 的页面 JPEG）
+- **提示词与术语表/自动提取彻底解耦（CLI + 桌面端双端支持）**：提示词文件只读不写；开始翻译时可选 `dict/glossaries/*.yaml` 或默认为空；自动提取的新人名/专有名词仅在本次翻译内存中跨批次生效，**翻译完成后默认自动销毁**，开启「保存术语表」开关才会保存至 `dict/glossaries/<名称>.yaml`
 - **实时 JSONL 结构化日志**（`result/cli_pipeline_*.jsonl`、`result/cli_gemlatch_*.jsonl`、`result/cli_worker_*.log`）
 - **桌面端零侵入增强插件**（`local_plugins/custom_enhancements.py`）：`Chinese/` 输出开关与防递归扫描、常用字体 MRU 置顶下拉框、字体磁盘缓存、批量 6 属性 `Ctrl+C`/`Ctrl+V` 样式复制粘贴、`hayai_ocr_v2_7` & `baberu_ocr` OCR 模型支持
 
@@ -191,7 +192,11 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 | `--concurrent / --no-concurrent` | `concurrent` | 启用页级并发流水线（仅 `gemlatch` 模式） |
 | `--batch-pages` | `5` | 每批合并发送的页数；失败/风控时自动降级为逐页发送 |
 | `--max-retries` | `3` | 单页失败/漏行/拒答时的独立重试次数 |
-| `--prompt-file` | `dict/日漫翻译提示词.yaml`（存在时） | 自定义提示词路径，传 `""` 可禁用默认提示词 |
+| `--prompt-file` | `dict/日漫翻译提示词.yaml`（存在时） | 自定义提示词路径（只读，不读取也不写回术语表），传 `""` 可禁用默认提示词 |
+| `--glossary` | 空（不加载） | 指定 `dict/glossaries/` 下的独立术语表名称或路径；不传则从空白开始 |
+| `--extract-glossary / --no-extract-glossary` | 跟随 `config.json` | 翻译过程中自动提取新人名/专有名词并在本次会话内供后续批次使用 |
+| `--save-glossary / --no-save-glossary` | `no-save-glossary` | 默认翻译完成后销毁临时术语表；开启后保存到 `dict/glossaries/<名称>.yaml` |
+| `--save-glossary-name` | 漫画目录名 | 开启 `--save-glossary` 时自定义保存文件名 |
 | `--prompt-refresh-every` | `30` | 每 N 个真实发送批次刷新一次完整提示词（`0` = 仅第 1 批） |
 | `--semantic-linebreak / --no-semantic-linebreak` | 跟随 `config.json` | 启用 `[BR]` 语义断行标记 |
 | `--multimodal / --no-multimodal` | `no-multimodal` | 是否附加压缩页面图给 Gemini Web |

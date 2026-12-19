@@ -45,6 +45,9 @@ _CACHED_STATE: Dict[str, Any] = {
     "font_usage_counts": {},
     "font_recent_seq": {},
     "font_seq_counter": 0,
+    "selected_glossary_path": "",
+    "save_extracted_glossary": False,
+    "save_glossary_name": "",
 }
 _CACHED_MTIME_NS: int = -1
 
@@ -89,6 +92,9 @@ def _load_state() -> Dict[str, Any]:
                             "font_usage_counts": counts,
                             "font_recent_seq": recent_seq,
                             "font_seq_counter": seq_counter,
+                            "selected_glossary_path": str(data.get("selected_glossary_path") or "").strip(),
+                            "save_extracted_glossary": bool(data.get("save_extracted_glossary", False)),
+                            "save_glossary_name": str(data.get("save_glossary_name") or "").strip(),
                         }
                     _CACHED_MTIME_NS = stat.st_mtime_ns
         except Exception as exc:
@@ -283,6 +289,27 @@ def _patch_app_logic_module(mod: Any) -> bool:
                 return orig_worker_calc(self, image_path, save_info)
 
             worker_cls._calculate_output_path = _hooked_worker_calculate_output_path
+        orig_worker_run = getattr(worker_cls, "run", None)
+        if callable(orig_worker_run) and not getattr(worker_cls, "_custom_glossary_run_patched", False):
+            def _hooked_worker_run(self, *args, **kwargs):
+                source_hint = ""
+                try:
+                    files = getattr(self, "files", None) or getattr(self, "source_files", None) or []
+                    if files:
+                        first_f = str(files[0])
+                        source_hint = os.path.basename(
+                            first_f if os.path.isdir(first_f) else os.path.dirname(first_f)
+                        )
+                except Exception:
+                    source_hint = ""
+                begin_glossary_session(source_hint=source_hint)
+                try:
+                    return orig_worker_run(self, *args, **kwargs)
+                finally:
+                    end_glossary_session(source_hint=source_hint)
+
+            worker_cls.run = _hooked_worker_run
+            worker_cls._custom_glossary_run_patched = True
         worker_cls._custom_chinese_patched = True
 
     if not getattr(app_logic_cls, "_custom_chinese_patched", False):
@@ -493,6 +520,86 @@ def _patch_translation_page_module(mod: Any) -> bool:
 
                 chinese_switch.checkedChanged.connect(_on_chinese_switch_toggled)
                 _apply_chinese_switch_ui(is_save_to_chinese_dir_enabled())
+
+                # 独立术语表控制条（与提示词完全解耦：默认不选为空，默认翻译后销毁）
+                try:
+                    from PyQt6.QtWidgets import QComboBox, QLineEdit, QPushButton
+
+                    glossary_bar = QWidget(task_card)
+                    glossary_layout = QHBoxLayout(glossary_bar)
+                    glossary_layout.setContentsMargins(0, 4, 0, 0)
+                    glossary_layout.setSpacing(8)
+
+                    g_label = CaptionLabel("术语表:", glossary_bar)
+                    g_label.setToolTip("独立于提示词文件的术语表（dict/glossaries/），默认为空")
+                    g_combo = QComboBox(glossary_bar)
+                    g_combo.setMinimumWidth(160)
+                    g_combo.setToolTip("开始翻译时加载的初始术语表；选“不使用（默认空）”则从空白开始")
+
+                    g_refresh = QPushButton("刷新", glossary_bar)
+                    g_refresh.setFixedWidth(48)
+
+                    save_label = CaptionLabel("保存提取的术语表:", glossary_bar)
+                    save_label.setToolTip("关闭时自动提取的术语仅在本次翻译生效，结束后自动销毁；开启后保存到 dict/glossaries/")
+                    save_switch = ToggleSwitch(
+                        parent=glossary_bar,
+                        checked=is_save_extracted_glossary_enabled(),
+                    )
+                    save_switch.setToolTip(save_label.toolTip())
+
+                    name_input = QLineEdit(glossary_bar)
+                    name_input.setPlaceholderText("保存名称（留空按目录名）")
+                    name_input.setText(get_save_glossary_name())
+                    name_input.setMaximumWidth(170)
+                    name_input.setEnabled(is_save_extracted_glossary_enabled())
+
+                    def _populate_glossary_combo() -> None:
+                        selected = get_selected_glossary_path()
+                        g_combo.blockSignals(True)
+                        try:
+                            g_combo.clear()
+                            g_combo.addItem("不使用（默认空）", "")
+                            for item in list_available_glossaries():
+                                g_combo.addItem(item["name"], item["rel_path"])
+                            idx = g_combo.findData(selected)
+                            g_combo.setCurrentIndex(idx if idx >= 0 else 0)
+                            if idx < 0 and selected:
+                                set_selected_glossary_path("")
+                        finally:
+                            g_combo.blockSignals(False)
+
+                    def _on_glossary_changed(_idx: int) -> None:
+                        set_selected_glossary_path(str(g_combo.currentData() or ""))
+
+                    def _on_save_switch_toggled(checked: bool) -> None:
+                        set_save_extracted_glossary_enabled(bool(checked))
+                        name_input.setEnabled(bool(checked))
+
+                    def _on_save_name_changed(text: str) -> None:
+                        set_save_glossary_name(text)
+
+                    _populate_glossary_combo()
+                    g_combo.currentIndexChanged.connect(_on_glossary_changed)
+                    g_refresh.clicked.connect(_populate_glossary_combo)
+                    save_switch.checkedChanged.connect(_on_save_switch_toggled)
+                    name_input.textChanged.connect(_on_save_name_changed)
+
+                    glossary_layout.addWidget(g_label)
+                    glossary_layout.addWidget(g_combo)
+                    glossary_layout.addWidget(g_refresh)
+                    glossary_layout.addSpacing(8)
+                    glossary_layout.addWidget(save_label)
+                    glossary_layout.addWidget(save_switch)
+                    glossary_layout.addWidget(name_input)
+                    glossary_layout.addStretch(1)
+
+                    next_row = task_layout.rowCount()
+                    task_layout.addWidget(glossary_bar, next_row, 0, 1, 6)
+                    self.custom_glossary_combo = g_combo
+                    self.custom_save_glossary_switch = save_switch
+                    self.custom_save_glossary_name = name_input
+                except Exception as g_exc:
+                    logger.warning("Failed to inject standalone glossary bar: %s", g_exc)
         except Exception as exc:
             logger.warning("Failed to inject Chinese directory switch into translation page: %s", exc)
         return page
@@ -1602,6 +1709,351 @@ def _patch_ocr_registry_module(mod: Any) -> bool:
 
 
 # ============================================================================
+# 3.5 提示词与术语表/自动提取解耦（默认阅后即焚 + 可选保存/加载独立术语表）
+# ============================================================================
+
+GLOSSARIES_DIR = os.path.join(PROJECT_ROOT, "dict", "glossaries")
+_GLOSSARY_CATEGORIES = ("Person", "Location", "Org", "Item", "Skill", "Creature")
+_GLOSSARY_CAT_MAP = {
+    "person": "Person",
+    "location": "Location",
+    "org": "Org",
+    "organization": "Org",
+    "item": "Item",
+    "skill": "Skill",
+    "creature": "Creature",
+}
+_GLOSSARY_LOCK = threading.RLock()
+_SESSION_GLOSSARY: Dict[str, List[Dict[str, Any]]] = {c: [] for c in _GLOSSARY_CATEGORIES}
+_SESSION_GLOSSARY_ACTIVE: bool = False
+_SESSION_SOURCE_HINT: str = ""
+_SESSION_MODIFIED: bool = False
+
+
+def get_selected_glossary_path() -> str:
+    return str(_load_state().get("selected_glossary_path") or "").strip()
+
+
+def set_selected_glossary_path(path: str) -> None:
+    with _STATE_LOCK:
+        state = _load_state()
+        state["selected_glossary_path"] = str(path or "").strip()
+        _save_state()
+
+
+def is_save_extracted_glossary_enabled() -> bool:
+    return bool(_load_state().get("save_extracted_glossary", False))
+
+
+def set_save_extracted_glossary_enabled(enabled: bool) -> None:
+    with _STATE_LOCK:
+        state = _load_state()
+        state["save_extracted_glossary"] = bool(enabled)
+        _save_state()
+
+
+def get_save_glossary_name() -> str:
+    return str(_load_state().get("save_glossary_name") or "").strip()
+
+
+def set_save_glossary_name(name: str) -> None:
+    with _STATE_LOCK:
+        state = _load_state()
+        state["save_glossary_name"] = str(name or "").strip()
+        _save_state()
+
+
+def _empty_glossary_dict() -> Dict[str, List[Dict[str, Any]]]:
+    return {c: [] for c in _GLOSSARY_CATEGORIES}
+
+
+def _glossary_term_count(data: Dict[str, List[Dict[str, Any]]]) -> int:
+    return sum(len(v) for v in data.values() if isinstance(v, list))
+
+
+def _load_raw_glossary_yaml(file_path: str) -> Dict[str, List[Dict[str, Any]]]:
+    result = _empty_glossary_dict()
+    if not file_path or not os.path.isfile(file_path):
+        return result
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in (".yaml", ".yml"):
+            import yaml  # type: ignore
+
+            loaded = yaml.safe_load(raw)
+        else:
+            loaded = json.loads(raw)
+    except Exception as exc:
+        logger.warning("Failed to load glossary file %s: %s", file_path, exc)
+        return result
+
+    if not isinstance(loaded, dict):
+        return result
+    src = loaded.get("glossary") if isinstance(loaded.get("glossary"), dict) else loaded
+    if not isinstance(src, dict):
+        return result
+
+    for cat_key, entries in src.items():
+        norm_cat = _GLOSSARY_CAT_MAP.get(str(cat_key).strip().lower())
+        if norm_cat and isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict) and str(item.get("original") or "").strip():
+                    result[norm_cat].append(dict(item))
+        elif isinstance(entries, str) and str(cat_key).strip() and entries.strip():
+            result["Person"].append({"original": str(cat_key).strip(), "translation": entries.strip()})
+    return result
+
+
+def _save_raw_glossary_yaml(file_path: str, data: Dict[str, List[Dict[str, Any]]]) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
+    merged = _load_raw_glossary_yaml(file_path) if os.path.isfile(file_path) else _empty_glossary_dict()
+    seen: set[str] = set()
+    for entries in merged.values():
+        for entry in entries:
+            k = str(entry.get("original") or "").strip().casefold()
+            if k:
+                seen.add(k)
+    for cat in _GLOSSARY_CATEGORIES:
+        for entry in data.get(cat, []):
+            orig = str(entry.get("original") or "").strip()
+            if not orig or orig.casefold() in seen:
+                continue
+            merged[cat].append(dict(entry))
+            seen.add(orig.casefold())
+
+    payload = {"glossary": merged}
+    tmp_path = file_path + ".tmp"
+    try:
+        import yaml  # type: ignore
+
+        text = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    except Exception:
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp_path, file_path)
+    return file_path
+
+
+def list_available_glossaries() -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    if not os.path.isdir(GLOSSARIES_DIR):
+        return items
+    for fname in sorted(os.listdir(GLOSSARIES_DIR)):
+        ext = os.path.splitext(fname)[1].lower()
+        if ext not in (".yaml", ".yml", ".json"):
+            continue
+        full_p = os.path.join(GLOSSARIES_DIR, fname)
+        if not os.path.isfile(full_p):
+            continue
+        rel_p = os.path.join("dict", "glossaries", fname).replace("\\", "/")
+        items.append({"name": os.path.splitext(fname)[0], "filename": fname, "rel_path": rel_p, "path": full_p})
+    return items
+
+
+def begin_glossary_session(source_hint: str = "", glossary_path_override: str | None = None) -> None:
+    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
+    with _GLOSSARY_LOCK:
+        _SESSION_GLOSSARY = _empty_glossary_dict()
+        _SESSION_GLOSSARY_ACTIVE = True
+        _SESSION_SOURCE_HINT = str(source_hint or "").strip()
+        _SESSION_MODIFIED = False
+        chosen = (
+            str(glossary_path_override).strip()
+            if glossary_path_override is not None
+            else get_selected_glossary_path()
+        )
+        if chosen:
+            full_p = chosen if os.path.isabs(chosen) else os.path.join(PROJECT_ROOT, chosen)
+            if os.path.isfile(full_p):
+                _SESSION_GLOSSARY = _load_raw_glossary_yaml(full_p)
+                logger.info(
+                    "Loaded standalone glossary (%d terms) from %s",
+                    _glossary_term_count(_SESSION_GLOSSARY),
+                    full_p,
+                )
+
+
+def merge_session_glossary_terms(new_terms: List[Dict[str, Any]]) -> bool:
+    global _SESSION_MODIFIED
+    if not new_terms:
+        return False
+    with _GLOSSARY_LOCK:
+        seen: set[str] = set()
+        for entries in _SESSION_GLOSSARY.values():
+            for entry in entries:
+                k = str(entry.get("original") or "").strip().casefold()
+                if k:
+                    seen.add(k)
+        added = False
+        for term in new_terms:
+            if not isinstance(term, dict):
+                continue
+            orig = str(term.get("original") or "").strip()
+            if not orig or orig.casefold() in seen:
+                continue
+            trans = str(term.get("translation") or "").strip()
+            aliases = term.get("aliases")
+            if not trans and isinstance(aliases, list) and aliases:
+                first_alias = aliases[0]
+                if isinstance(first_alias, dict):
+                    trans = str(first_alias.get("translation") or "").strip()
+            if not trans:
+                continue
+            cat = _GLOSSARY_CAT_MAP.get(str(term.get("category") or "person").strip().lower(), "Person")
+            _SESSION_GLOSSARY[cat].append({"original": orig, "translation": trans})
+            seen.add(orig.casefold())
+            added = True
+        if added:
+            _SESSION_MODIFIED = True
+        return added
+
+
+def get_session_glossary_snapshot() -> Dict[str, List[Dict[str, Any]]]:
+    with _GLOSSARY_LOCK:
+        return {k: [dict(item) for item in v] for k, v in _SESSION_GLOSSARY.items()}
+
+
+def end_glossary_session(source_hint: str = "", save_override: bool | None = None, save_name_override: str | None = None) -> str:
+    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
+    saved_path = ""
+    with _GLOSSARY_LOCK:
+        should_save = is_save_extracted_glossary_enabled() if save_override is None else bool(save_override)
+        term_count = _glossary_term_count(_SESSION_GLOSSARY)
+        if should_save and term_count > 0:
+            raw_name = (
+                str(save_name_override).strip()
+                if save_name_override is not None
+                else get_save_glossary_name()
+            )
+            if not raw_name:
+                selected = get_selected_glossary_path()
+                if selected:
+                    raw_name = os.path.splitext(os.path.basename(selected))[0]
+                else:
+                    raw_name = str(source_hint or _SESSION_SOURCE_HINT or "auto_glossary").strip()
+            safe_name = "".join(ch if ch not in '<>:"/\\|?*' else "_" for ch in raw_name).strip() or "auto_glossary"
+            if not os.path.splitext(safe_name)[1]:
+                safe_name += ".yaml"
+            target = os.path.join(GLOSSARIES_DIR, safe_name)
+            try:
+                saved_path = _save_raw_glossary_yaml(target, _SESSION_GLOSSARY)
+                logger.info("Saved session glossary (%d terms) to %s", term_count, saved_path)
+            except Exception as exc:
+                logger.warning("Failed to save session glossary to %s: %s", target, exc)
+        # 默认阅后即焚：无论是否保存，结束时均彻底清空会话内存术语表
+        _SESSION_GLOSSARY = _empty_glossary_dict()
+        _SESSION_GLOSSARY_ACTIVE = False
+        _SESSION_SOURCE_HINT = ""
+        _SESSION_MODIFIED = False
+    return saved_path
+
+
+def _is_user_prompt_file(file_path: str) -> bool:
+    """判断路径是否是 dict/ 下的用户自定义提示词文件（而非内置系统模板或 dict/glossaries/）。"""
+    if not file_path:
+        return False
+    norm = os.path.normcase(os.path.abspath(file_path))
+    dict_root = os.path.normcase(os.path.abspath(os.path.join(PROJECT_ROOT, "dict")))
+    gloss_root = os.path.normcase(os.path.abspath(GLOSSARIES_DIR))
+    if norm.startswith(gloss_root + os.sep):
+        return False
+    if not norm.startswith(dict_root + os.sep):
+        return False
+    base = os.path.basename(norm)
+    if base.startswith("system_prompt_"):
+        return False
+    return True
+
+
+def _patch_prompt_loader_module(mod: Any) -> bool:
+    if getattr(mod, "_custom_glossary_decoupled_patched", False):
+        return True
+    orig_load = getattr(mod, "load_prompt_file", None)
+    if not callable(orig_load):
+        return False
+
+    def _hooked_load_prompt_file(path: str):
+        data = orig_load(path)
+        if isinstance(data, dict) and _is_user_prompt_file(path):
+            copied = dict(data)
+            # 彻底切断提示词自带的旧 glossary，改由独立会话术语表注入
+            copied.pop("glossary", None)
+            snap = get_session_glossary_snapshot()
+            if _glossary_term_count(snap) > 0:
+                copied["glossary"] = snap
+            return copied
+        return data
+
+    mod.load_prompt_file = _hooked_load_prompt_file
+    mod._custom_glossary_decoupled_patched = True
+    logger.debug("Patched prompt_loader.load_prompt_file for prompt/glossary decoupling")
+    return True
+
+
+def _hooked_merge_glossary_to_file(file_path: str, new_terms: List[Dict[str, Any]]) -> bool:
+    """拦截所有内置翻译器的术语写回：绝不修改提示词文件，仅写入内存会话术语表。"""
+    return merge_session_glossary_terms(new_terms)
+
+
+def _patch_translators_common_module(mod: Any) -> bool:
+    if getattr(mod, "_custom_glossary_merge_patched", False):
+        return True
+    if not callable(getattr(mod, "merge_glossary_to_file", None)):
+        return False
+    mod._orig_merge_glossary_to_file = mod.merge_glossary_to_file
+    mod.merge_glossary_to_file = _hooked_merge_glossary_to_file
+    mod._custom_glossary_merge_patched = True
+    for sub in (
+        "manga_translator.translators.gemini",
+        "manga_translator.translators.gemini_hq",
+        "manga_translator.translators.openai",
+        "manga_translator.translators.openai_hq",
+    ):
+        sub_mod = sys.modules.get(sub)
+        if sub_mod is not None and hasattr(sub_mod, "merge_glossary_to_file"):
+            sub_mod.merge_glossary_to_file = _hooked_merge_glossary_to_file
+    logger.debug("Patched translators.common.merge_glossary_to_file to ephemeral session glossary")
+    return True
+
+
+def _patch_translator_submodule(mod: Any) -> bool:
+    if getattr(mod, "_custom_glossary_sub_patched", False):
+        return True
+    if hasattr(mod, "merge_glossary_to_file"):
+        mod.merge_glossary_to_file = _hooked_merge_glossary_to_file
+    mod._custom_glossary_sub_patched = True
+    return True
+
+
+def _patch_translation_service_module(mod: Any) -> bool:
+    cls = getattr(mod, "TranslationService", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_custom_glossary_service_patched", False):
+        return True
+    orig_translate_batch = getattr(cls, "translate_batch", None)
+    if not callable(orig_translate_batch):
+        return False
+
+    async def _hooked_translate_batch(self, *args, **kwargs):
+        need_session = not _SESSION_GLOSSARY_ACTIVE
+        if need_session:
+            begin_glossary_session(source_hint="editor_batch")
+        try:
+            return await orig_translate_batch(self, *args, **kwargs)
+        finally:
+            if need_session:
+                end_glossary_session(source_hint="editor_batch")
+
+    cls.translate_batch = _hooked_translate_batch
+    cls._custom_glossary_service_patched = True
+    return True
+
+
+# ============================================================================
 # 4. 导入钩子注册（监控目标模块加载并自动注入补丁）
 # ============================================================================
 
@@ -1610,8 +2062,16 @@ _TARGET_PATCHERS = {
     "manga_translator.ocr": _patch_ocr_registry_module,
     "manga_translator.manga_translator": _patch_manga_translator_module,
     "manga_translator.rendering.text_render._fonts": _patch_fonts_runtime_module,
+    "manga_translator.translators.prompt_loader": _patch_prompt_loader_module,
+    "manga_translator.translators.common": _patch_translators_common_module,
+    "manga_translator.translators.gemini": _patch_translator_submodule,
+    "manga_translator.translators.gemini_hq": _patch_translator_submodule,
+    "manga_translator.translators.openai": _patch_translator_submodule,
+    "manga_translator.translators.openai_hq": _patch_translator_submodule,
     "app_logic": _patch_app_logic_module,
     "desktop_qt_ui.app_logic": _patch_app_logic_module,
+    "services.translation_service": _patch_translation_service_module,
+    "desktop_qt_ui.services.translation_service": _patch_translation_service_module,
     "services.export_service": _patch_export_service_module,
     "desktop_qt_ui.services.export_service": _patch_export_service_module,
     "services.file_service": _patch_file_service_module,

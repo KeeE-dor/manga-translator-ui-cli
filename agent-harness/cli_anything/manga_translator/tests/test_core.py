@@ -1482,3 +1482,165 @@ def test_cli_batch_pages_and_max_retries_defaults_in_help() -> None:
         assert "5" in res.output
         assert "--max-retries" in res.output
         assert "3" in res.output
+
+
+def test_session_glossary_lifecycle_and_parsing(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.glossary import (
+        SessionGlossary,
+        load_glossary_file,
+        parse_new_terms_block,
+    )
+
+    repo_root = tmp_path / "repo"
+    gloss_dir = repo_root / "dict" / "glossaries"
+    gloss_dir.mkdir(parents=True, exist_ok=True)
+    initial_file = gloss_dir / "init.yaml"
+    initial_file.write_text(
+        "glossary:\n  Person:\n    - original: 田中\n      translation: 田中\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_new_terms_block(
+        {
+            "summary": (
+                "<<<TRANSLATIONS_START>>>\n#P0\n0\t译文\n<<<TRANSLATIONS_END>>>\n"
+                "<<<NEW_TERMS_START>>>\n"
+                "Category\tOriginal\tTranslation\n"
+                "Person\t田中\t覆盖尝试\n"
+                "Location\t王都\t王都\n"
+                "organization\t騎士団\t骑士团\n"
+                "<<<NEW_TERMS_END>>>"
+            )
+        }
+    )
+    assert len(parsed) == 3
+
+    sg = SessionGlossary()
+    sg.load_initial("init", repo_root=repo_root)
+    added = sg.merge_terms(parsed)
+    assert added == 2
+    assert sg.to_flat_dict()["田中"] == "田中"
+    matched = sg.match_for_texts(["王都の騎士団", "无关台词"])
+    assert matched == {"王都": "王都", "騎士団": "骑士团"}
+
+    saved_path = sg.save_to("saved_test", repo_root=repo_root)
+    assert saved_path.is_file()
+    reloaded = load_glossary_file(saved_path)
+    assert {r["original"] for r in reloaded["Location"]} == {"王都"}
+
+    sg.clear()
+    assert sg.count() == 0
+
+
+def test_decoupled_glossary_serial_and_concurrent_ephemeral(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    dict_dir = repo_root / "dict"
+    dict_dir.mkdir(parents=True, exist_ok=True)
+    prompt_path = dict_dir / "日漫翻译提示词.yaml"
+    prompt_bytes = b"system_prompt: |\n  Translate naturally.\n"
+    prompt_path.write_bytes(prompt_bytes)
+
+    ch_dir = tmp_path / "ch_gloss"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "アリアが来た", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "アリアは強い", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    prompts_seen: list[str] = []
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        prompts_seen.append(task_text)
+        if "#P0" in task_text:
+            return {
+                "summary": (
+                    "<<<TRANSLATIONS_START>>>\n#P0\n0\t艾莉娅来了\n<<<TRANSLATIONS_END>>>\n"
+                    "<<<NEW_TERMS_START>>>\nPerson\tアリア\t艾莉娅\n<<<NEW_TERMS_END>>>"
+                )
+            }
+        return {
+            "summary": (
+                "<<<TRANSLATIONS_START>>>\n#P1\n0\t艾莉娅很强\n<<<TRANSLATIONS_END>>>"
+            )
+        }
+
+    manifest = export_manifest(proj, untranslated_only=True, dedup=False, skip_punct=True)
+    with (
+        patch.object(gl_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(gl_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+        patch.object(gl_mod, "_invoke_gemlatch", side_effect=fake_invoke),
+    ):
+        res = gl_mod.translate_via_gemlatch(
+            proj,
+            manifest,
+            batch_pages=1,
+            prompt_refresh_every=0,
+            repo_root=repo_root,
+            extract_glossary=True,
+            save_glossary=False,
+        )
+
+    assert res["extracted_terms_count"] == 1
+    assert res["saved_glossary_path"] == ""
+    assert len(prompts_seen) == 2
+    assert "アリア => 艾莉娅" in prompts_seen[1]
+    assert prompt_path.read_bytes() == prompt_bytes
+    assert not (repo_root / "dict" / "glossaries").exists()
+
+    class _NoExtractWorker:
+        def __enter__(self) -> "_NoExtractWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    prompts_seen.clear()
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+        patch.object(export_mod, "find_repo_root", return_value=repo_root),
+    ):
+        c_res = export_mod.run_concurrent_pipeline(
+            proj,
+            batch_pages=1,
+            prompt_refresh_every=0,
+            no_render=True,
+            extract_glossary=True,
+            save_glossary=True,
+            save_glossary_name="ch_gloss_saved",
+            worker_factory=_NoExtractWorker,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert c_res["extracted_terms_count"] == 1
+    assert (repo_root / "dict" / "glossaries" / "ch_gloss_saved.yaml").is_file()
+    assert len(prompts_seen) == 2
+    assert "アリア => 艾莉娅" in prompts_seen[1]
+
+
+def test_cli_glossary_commands_and_pipeline_help(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    gloss_dir = repo_root / "dict" / "glossaries"
+    gloss_dir.mkdir(parents=True, exist_ok=True)
+    target = gloss_dir / "demo.yaml"
+    target.write_text("glossary:\n  Person:\n    - original: 佐藤\n      translation: 佐藤\n", encoding="utf-8")
+
+    runner = CliRunner()
+    with patch("cli_anything.manga_translator.core.glossary.find_repo_root", return_value=repo_root):
+        r_list = runner.invoke(cli_mod.cli, ["--json", "glossary", "list"])
+        assert r_list.exit_code == 0
+        assert "demo" in r_list.output
+
+        r_show = runner.invoke(cli_mod.cli, ["--json", "glossary", "show", "demo"])
+        assert r_show.exit_code == 0
+        assert "佐藤" in r_show.output
+
+        r_del = runner.invoke(cli_mod.cli, ["--json", "glossary", "delete", "demo"])
+        assert r_del.exit_code == 0
+        assert not target.exists()
+
+    r_help = runner.invoke(cli_mod.cli, ["pipeline", "run", "--help"])
+    assert r_help.exit_code == 0
+    for opt in ("--glossary", "--extract-glossary", "--save-glossary", "--save-glossary-name"):
+        assert opt in r_help.output
