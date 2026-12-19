@@ -2950,3 +2950,127 @@ def test_desktop_plugin_safe_float_style_patch_and_refcounted_glossary_sessions(
     finally:
         mod.end_glossary_session(source_hint="outer", save_override=False)
     assert len(mod.get_session_glossary_snapshot().get("Person") or []) == 0
+
+
+def test_panel_aware_reading_order_and_detection(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.manifest import (
+        _sort_panels_reading_order,
+        detect_manga_panels,
+        order_regions_for_reading,
+    )
+
+    # Top full-width panel (P1) + tall right panel (P2) + 2 stacked left panels (P3, P4)
+    p1 = (20, 20, 760, 180)
+    p2 = (420, 230, 360, 550)
+    p3 = (20, 230, 370, 250)
+    p4 = (20, 510, 370, 270)
+    sorted_panels = _sort_panels_reading_order([p4, p2, p3, p1], right_to_left=True)
+    assert sorted_panels == [p1, p2, p3, p4]
+
+    regions = [
+        {"text": "left-bottom", "lines": [[[40, 530], [120, 530], [120, 560], [40, 560]]]},
+        {"text": "right-tall", "lines": [[[500, 300], [600, 300], [600, 330], [500, 330]]]},
+        {"text": "left-top", "lines": [[[40, 250], [120, 250], [120, 280], [40, 280]]]},
+        {"text": "top-full", "lines": [[[600, 50], [700, 50], [700, 80], [600, 80]]]},
+    ]
+    order = order_regions_for_reading(
+        regions,
+        right_to_left=True,
+        panels=[p4, p2, p3, p1],
+    )
+    assert order == [3, 1, 2, 0]
+
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+
+    img = np.full((800, 800), 255, dtype=np.uint8)
+    for x, y, w, h in (p1, p2, p3, p4):
+        cv2.rectangle(img, (x, y), (x + w, y + h), 60, thickness=-1)
+    img_path = tmp_path / "panels.png"
+    ok, encoded = cv2.imencode(".png", img)
+    assert ok
+    img_path.write_bytes(encoded.tobytes())
+
+    detected = detect_manga_panels(img_path)
+    assert len(detected) >= 4
+
+
+def test_audit_project_translations(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.manifest import audit_project_translations
+
+    ch_dir = tmp_path / "ch_qa"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    j0 = _write_page_json(
+        p0,
+        [
+            {"text": "おはよう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "アリス", "translation": "爱丽丝・莉泽", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "行くぞ！", "translation": "去吧ぞ", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "！？", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+        ],
+    )
+    proj = create_project([str(ch_dir)], profile="default")
+    proj["pages"][0]["json_path"] = str(j0)
+
+    report = audit_project_translations(proj, target_lang="CHS")
+    assert report["ok"] is False
+    assert report["empty_count"] == 1
+    assert report["residual_kana_count"] == 1
+    assert report["total_issues"] == 2
+    kinds = {item["kind"] for item in report["issues"]}
+    assert kinds == {"empty_translation", "residual_kana"}
+
+    jp_report = audit_project_translations(proj, target_lang="JPN")
+    assert jp_report["residual_kana_count"] == 0
+
+
+def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+    from cli_anything.manga_translator.core.doctor import format_doctor_report, run_doctor
+    from cli_anything.manga_translator.manga_translator_cli import cli
+
+    ch_dir = tmp_path / "ch_cli_qa"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    j0 = _write_page_json(
+        p0,
+        [
+            {"text": "おはよう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "行くぞ", "translation": "去吧ぞ", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+        ],
+    )
+    proj = create_project([str(ch_dir)], profile="default")
+    proj["pages"][0]["json_path"] = str(j0)
+    proj_file = tmp_path / "qa_proj.json"
+    save_project(proj, proj_file)
+
+    runner = CliRunner()
+    res_qa = runner.invoke(cli, ["--json", "--project", str(proj_file), "text", "qa"])
+    assert res_qa.exit_code == 0, res_qa.output
+    qa_data = json.loads(res_qa.output)
+    assert qa_data["ok"] is False
+    assert qa_data["empty_count"] == 1
+    assert qa_data["residual_kana_count"] == 1
+
+    res_strict = runner.invoke(cli, ["--json", "--project", str(proj_file), "text", "qa", "--strict"])
+    assert res_strict.exit_code == 2
+
+    # Doctor check on isolated fake repo root
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "manga_translator").mkdir(parents=True)
+    (fake_repo / "config").mkdir(parents=True)
+    (fake_repo / "agent-harness").mkdir(parents=True)
+    (fake_repo / "config" / "cli_config.example.json").write_text(
+        json.dumps({"via": "agent", "self_translate": True}), encoding="utf-8"
+    )
+    doc = run_doctor(repo_root=fake_repo, check_api=False, check_gemlatch=False)
+    assert doc["ok"] is True
+    assert doc["summary"]["error"] == 0
+    rendered = format_doctor_report(doc)
+    assert "manga-translator-ui-cli doctor" in rendered
+    assert "HEALTHY" in rendered
+
+    res_doc = runner.invoke(cli, ["--json", "doctor", "--no-api", "--no-gemlatch"])
+    assert res_doc.exit_code == 0, res_doc.output
+    doc_json = json.loads(res_doc.output)
+    assert "checks" in doc_json and "summary" in doc_json
+

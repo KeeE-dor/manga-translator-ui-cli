@@ -142,6 +142,8 @@ manga-translator-ui-cli --json translate check-gemlatch --port 3006
 | `render` | `presets`, `inpaint [INPUTS...]`, `run [INPUTS...] [--preset] [--output-dir]` | Mask-reuse inpainting and final offscreen rendering |
 | `pipeline` | `run [INPUTS...] --via gemlatch\|agent\|cmd\|builtin [--self-translate/--no-self-translate] [--concurrent/--no-concurrent] [--batch-pages 5] [--max-retries 3] [--glossary] [--extract-glossary/--no-extract-glossary] [--save-glossary/--no-save-glossary] [--save-glossary-name] [--prompt-refresh-every 30] [--semantic-linebreak/--no-semantic-linebreak] [--multimodal/--no-multimodal] [--delete-old-chat/--no-delete-old-chat] [--translate-cmd] [--inpaint] [--no-render]` | Single-command end-to-end automation (supports GemLatch outsourcing or mutually exclusive Agent self-translation) |
 | `session` | `status`, `undo`, `redo`, `history` | Undo/redo project state and page JSON edits (including deleted regions) |
+| `text` | `export [--format tsv\|json]`, `apply <patch>`, `qa [--target-lang CHS] [--pages] [--strict]` | Export panel-aware Compact TSV, apply patches, or audit empty translations & residual Japanese kana |
+| `doctor` | `doctor [--no-api] [--no-gemlatch]` | Check Python/CUDA, packages, configs, models, API, and GemLatch health |
 | `repl` | `repl` (or no arguments) | Interactive terminal shell |
 
 ## Environment Discovery

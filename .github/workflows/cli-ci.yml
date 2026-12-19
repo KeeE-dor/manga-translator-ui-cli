@@ -1,0 +1,48 @@
+name: CLI Unit Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "agent-harness/**"
+      - "local_plugins/**"
+      - "config/cli_config.example.json"
+      - "install.ps1"
+      - ".github/workflows/cli-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "agent-harness/**"
+      - "local_plugins/**"
+      - "config/cli_config.example.json"
+      - "install.ps1"
+      - ".github/workflows/cli-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  cli-unit-tests:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install lightweight CLI and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pyyaml pillow numpy opencv-python-headless
+          python -m pip install -e ./agent-harness
+
+      - name: Run CLI core unit tests
+        run: |
+          python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py -v
+
+      - name: Smoke test CLI doctor and help
+        run: |
+          manga-translator-ui-cli --help
+          manga-translator-ui-cli --json doctor --no-gemlatch --no-api

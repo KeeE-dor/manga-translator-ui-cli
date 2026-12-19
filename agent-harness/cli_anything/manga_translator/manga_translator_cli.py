@@ -38,6 +38,10 @@ from cli_anything.manga_translator.core.export import (
     run_inpaint,
     run_pipeline,
 )
+from cli_anything.manga_translator.core.doctor import (
+    format_doctor_report,
+    run_doctor,
+)
 from cli_anything.manga_translator.core.gemlatch_translator import (
     GemlatchError,
     check_gemlatch_health,
@@ -50,6 +54,7 @@ from cli_anything.manga_translator.core.glossary import (
 )
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
+    audit_project_translations,
     export_manifest,
     get_work_json_path,
     parse_patch_text,
@@ -656,6 +661,40 @@ def text_apply(state: _CliState, patch_file: str, keep_original_txt: bool) -> No
         f"(dedup={receipt['dedup_expanded']}, punct={receipt['punct_filled']}, "
         f"removed_orig_txt={receipt['original_txt_removed']}).",
     )
+
+
+@text.command("qa")
+@click.option("--target-lang", default="CHS", show_default=True, help="Target language code (kana check skipped for JPN).")
+@click.option("--pages", "pages_spec", default=None, help="Optional 0-based page selection (e.g. '0,2-5').")
+@click.option("--strict", is_flag=True, help="Exit with code 2 when any QA issues are found.")
+@_PASS_STATE
+@_handle_errors
+def text_qa(state: _CliState, target_lang: str, pages_spec: Optional[str], strict: bool) -> None:
+    """Audit translated project regions for empty translations and residual Japanese kana."""
+    from cli_anything.manga_translator.core.project import parse_pages_spec
+
+    proj = _require_project(state)
+    selected = parse_pages_spec(pages_spec, len(proj.get("pages") or [])) if pages_spec else None
+    report = audit_project_translations(proj, target_lang=target_lang, page_indices=selected)
+    lines = [
+        f"QA audit ({report['target_lang']}): checked {report['regions_checked']} regions across {report['pages_checked']} pages",
+        f"  empty_translation={report['empty_count']}, residual_kana={report['residual_kana_count']}, total_issues={report['total_issues']}",
+    ]
+    for issue in (report.get("issues") or [])[:20]:
+        kind = issue.get("kind", "")
+        pidx = issue.get("page_index")
+        rid = issue.get("region_id")
+        if kind == "residual_kana":
+            lines.append(
+                f"  - [P{pidx}#{rid}] residual_kana ({','.join(issue.get('kana_matches') or [])}): {issue.get('translation', '')}"
+            )
+        else:
+            lines.append(f"  - [P{pidx}#{rid}] empty_translation (src: {issue.get('source', '')})")
+    if len(report.get("issues") or []) > 20:
+        lines.append(f"  ... and {len(report['issues']) - 20} more issues (use --json for full list)")
+    _emit(state, report, "\n".join(lines))
+    if strict and not report.get("ok") and not state.repl_mode:
+        sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
@@ -1614,6 +1653,23 @@ def session_history(state: _CliState) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Environment diagnostics (doctor)
+# ---------------------------------------------------------------------------
+
+@cli.command("doctor")
+@click.option("--no-api", is_flag=True, help="Skip desktop API configuration check.")
+@click.option("--no-gemlatch", is_flag=True, help="Skip GemLatch gateway connectivity check.")
+@_PASS_STATE
+@_handle_errors
+def doctor_cmd(state: _CliState, no_api: bool, no_gemlatch: bool) -> None:
+    """Inspect Python/CUDA, packages, configs, models, API, and GemLatch health."""
+    report = run_doctor(check_api=not no_api, check_gemlatch=not no_gemlatch)
+    _emit(state, report, format_doctor_report(report))
+    if not report.get("ok") and not state.repl_mode:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------------------
 # REPL
 # ---------------------------------------------------------------------------
 
@@ -1628,7 +1684,8 @@ def repl(state: _CliState) -> None:
         "project new|open|save|info|status|profiles": "Manage manga translation projects",
         "config show|set|unset": "Edit runtime config overrides",
         "extract run": "Detect, OCR, and generate refined masks",
-        "text export|apply": "Export Compact TSV & apply translations",
+        "text export|apply|qa": "Export Compact TSV, apply patches, or run QA audit",
+        "doctor": "Check Python/CUDA, packages, configs, API, and GemLatch health",
         "translate check-gemlatch|gemlatch": "Delegate translation via GemLatch",
         "region list|set|delete": "Inspect or edit page text regions",
         "style list-presets|apply-preset": "Manage saved editor style presets",

@@ -38,12 +38,209 @@ _STYLE_FIELDS = frozenset(
 _TRAILING_REMOVABLE_PUNCT_CHARS = ".。．｡︒﹒,，︐﹐‚„"
 _TRAILING_CLOSERS = "\"'”’)]}）］】〉》」』"
 _OPENCC_CACHE: dict[str, Any] = {}
+_RESIDUAL_KANA_RE = re.compile(r"[\u3041-\u3096\u30A1-\u30FA]+")
+
+
+def _panel_center_and_area(panel: tuple[int, int, int, int]) -> tuple[float, float, float]:
+    x, y, w, h = panel
+    return (x + w * 0.5, y + h * 0.5, float(max(0, w) * max(0, h)))
+
+
+def _sort_panels_reading_order(
+    panels: list[tuple[int, int, int, int]],
+    *,
+    right_to_left: bool = True,
+) -> list[tuple[int, int, int, int]]:
+    """Sort panel bounding boxes ``(x, y, w, h)`` in manga reading order using recursive XY-cut."""
+    if len(panels) <= 1:
+        return list(panels)
+
+    boxes = [tuple(int(v) for v in p) for p in panels]  # type: ignore[misc]
+    min_x = min(b[0] for b in boxes)
+    max_x = max(b[0] + b[2] for b in boxes)
+    min_y = min(b[1] for b in boxes)
+    max_y = max(b[1] + b[3] for b in boxes)
+    span_w = max(1, max_x - min_x)
+    span_h = max(1, max_y - min_y)
+    tol_y = min(12, int(0.02 * span_h))
+    tol_x = min(12, int(0.02 * span_w))
+
+    # 1. Try clean horizontal gutter cut (top-to-bottom).
+    y_cuts = sorted({b[1] for b in boxes} | {b[1] + b[3] for b in boxes})
+    best_h_split: tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]] | None = None
+    best_h_gap = -1
+    for split_y in y_cuts:
+        top = [b for b in boxes if (b[1] + b[3]) <= split_y + tol_y]
+        bot = [b for b in boxes if b[1] >= split_y - tol_y]
+        if not top or not bot:
+            continue
+        if len(top) + len(bot) != len(boxes):
+            continue
+        if len(set(top) & set(bot)) > 0:
+            continue
+        top_max = max(b[1] + b[3] for b in top)
+        bot_min = min(b[1] for b in bot)
+        gap = bot_min - top_max
+        if gap > best_h_gap:
+            best_h_gap = gap
+            best_h_split = (top, bot)
+
+    if best_h_split is not None:
+        top, bot = best_h_split
+        return _sort_panels_reading_order(top, right_to_left=right_to_left) + _sort_panels_reading_order(
+            bot, right_to_left=right_to_left
+        )
+
+    # 2. Try clean vertical gutter cut (RTL or LTR).
+    x_cuts = sorted({b[0] for b in boxes} | {b[0] + b[2] for b in boxes})
+    best_v_split: tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]] | None = None
+    best_v_gap = -1
+    for split_x in x_cuts:
+        left = [b for b in boxes if (b[0] + b[2]) <= split_x + tol_x]
+        right = [b for b in boxes if b[0] >= split_x - tol_x]
+        if not left or not right:
+            continue
+        if len(left) + len(right) != len(boxes):
+            continue
+        if len(set(left) & set(right)) > 0:
+            continue
+        left_max = max(b[0] + b[2] for b in left)
+        right_min = min(b[0] for b in right)
+        gap = right_min - left_max
+        if gap > best_v_gap:
+            best_v_gap = gap
+            best_v_split = (left, right)
+
+    if best_v_split is not None:
+        left, right = best_v_split
+        first, second = (right, left) if right_to_left else (left, right)
+        return _sort_panels_reading_order(first, right_to_left=right_to_left) + _sort_panels_reading_order(
+            second, right_to_left=right_to_left
+        )
+
+    # 3. Fallback: band-RTL sorting by (cy, cx).
+    if right_to_left:
+        return sorted(
+            boxes,
+            key=lambda b: (
+                round((b[1] + b[3] * 0.5) / max(1.0, float(span_h) * 0.15)),
+                -(b[0] + b[2] * 0.5),
+                b[1],
+            ),
+        )
+    return sorted(
+        boxes,
+        key=lambda b: (
+            round((b[1] + b[3] * 0.5) / max(1.0, float(span_h) * 0.15)),
+            (b[0] + b[2] * 0.5),
+            b[1],
+        ),
+    )
+
+
+def detect_manga_panels(image_path: str | Path) -> list[tuple[int, int, int, int]]:
+    """Detect manga panel bounding boxes ``(x, y, w, h)`` using white-gutter contours."""
+    if not image_path:
+        return []
+    path = Path(image_path)
+    if not path.is_file():
+        return []
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception:
+        return []
+
+    try:
+        raw_bytes = np.fromfile(str(path), dtype=np.uint8)
+        if raw_bytes.size == 0:
+            return []
+        gray = cv2.imdecode(raw_bytes, cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.size == 0:
+            return []
+        img_h, img_w = gray.shape[:2]
+        page_area = float(img_w * img_h)
+        if page_area <= 0:
+            return []
+        mask = ((gray < 240).astype(np.uint8)) * 255
+        contours_info = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours = contours_info[0] if len(contours_info) == 2 else contours_info[1]
+        candidates: list[tuple[int, int, int, int]] = []
+        for cnt in contours or []:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < 20 or h < 20:
+                continue
+            area = float(w * h)
+            if area < 0.02 * page_area or area > 0.92 * page_area:
+                continue
+            candidates.append((int(x), int(y), int(w), int(h)))
+
+        filtered: list[tuple[int, int, int, int]] = []
+        for i, (x1, y1, w1, h1) in enumerate(candidates):
+            r1, b1 = x1 + w1, y1 + h1
+            contained = False
+            for j, (x2, y2, w2, h2) in enumerate(candidates):
+                if i == j:
+                    continue
+                r2, b2 = x2 + w2, y2 + h2
+                if x2 <= x1 and y2 <= y1 and r2 >= r1 and b2 >= b1 and (w2 * h2) > (w1 * h1):
+                    contained = True
+                    break
+            if not contained:
+                filtered.append((x1, y1, w1, h1))
+
+        if len(filtered) < 2:
+            return []
+        return filtered
+    except Exception:
+        return []
+
+
+def _sort_valid_items_band_rtl(
+    valid_items: list[tuple[int, float, float, float]],
+    *,
+    right_to_left: bool = True,
+) -> list[int]:
+    if not valid_items:
+        return []
+    heights_sorted = sorted(item[3] for item in valid_items)
+    mid = len(heights_sorted) // 2
+    if len(heights_sorted) % 2 == 1:
+        median_h = heights_sorted[mid]
+    else:
+        median_h = (heights_sorted[mid - 1] + heights_sorted[mid]) * 0.5
+    tol = max(45.0, median_h * 0.6) if median_h > 0 else 45.0
+
+    by_y = sorted(valid_items, key=lambda item: (item[2], item[0]))
+
+    bands: list[tuple[float, list[tuple[int, float, float, float]]]] = []
+    for item in by_y:
+        _idx, _cx, cy, _h = item
+        if not bands:
+            bands.append((cy, [item]))
+            continue
+        anchor_cy, members = bands[-1]
+        if cy - anchor_cy <= tol:
+            members.append(item)
+        else:
+            bands.append((cy, [item]))
+
+    ordered: list[int] = []
+    for _anchor_cy, members in bands:
+        if right_to_left:
+            members_sorted = sorted(members, key=lambda item: (-item[1], item[2], item[0]))
+        else:
+            members_sorted = sorted(members, key=lambda item: (item[1], item[2], item[0]))
+        ordered.extend(item[0] for item in members_sorted)
+    return ordered
 
 
 def order_regions_for_reading(
     regions: list[dict[str, Any]],
     *,
     right_to_left: bool = True,
+    image_path: str | Path | None = None,
+    panels: list[tuple[int, int, int, int]] | None = None,
 ) -> list[int]:
     """Return a permutation of region indices ordered for natural manga reading.
 
@@ -92,36 +289,52 @@ def order_regions_for_reading(
     if not valid_items:
         return list(range(len(regions)))
 
-    heights_sorted = sorted(heights)
-    mid = len(heights_sorted) // 2
-    if len(heights_sorted) % 2 == 1:
-        median_h = heights_sorted[mid]
-    else:
-        median_h = (heights_sorted[mid - 1] + heights_sorted[mid]) * 0.5
-    tol = max(45.0, median_h * 0.6) if median_h > 0 else 45.0
+    resolved_panels: list[tuple[int, int, int, int]] | None = None
+    if panels is not None:
+        resolved_panels = [tuple(int(v) for v in p) for p in panels]  # type: ignore[misc]
+    elif image_path:
+        resolved_panels = detect_manga_panels(image_path)
 
-    by_y = sorted(valid_items, key=lambda item: (item[2], item[0]))
+    if resolved_panels and len(resolved_panels) >= 2:
+        sorted_panels = _sort_panels_reading_order(resolved_panels, right_to_left=right_to_left)
+        panel_buckets: list[list[tuple[int, float, float, float]]] = [[] for _ in sorted_panels]
+        unmatched: list[tuple[int, float, float, float]] = []
+        pad = 4.0
 
-    bands: list[tuple[float, list[tuple[int, float, float, float]]]] = []
-    for item in by_y:
-        _idx, _cx, cy, _h = item
-        if not bands:
-            bands.append((cy, [item]))
-            continue
-        anchor_cy, members = bands[-1]
-        if cy - anchor_cy <= tol:
-            members.append(item)
-        else:
-            bands.append((cy, [item]))
+        for item in valid_items:
+            _idx, cx, cy, _h = item
+            containing: list[tuple[float, int]] = []
+            for p_idx, (px, py, pw, ph) in enumerate(sorted_panels):
+                if (px - pad) <= cx <= (px + pw + pad) and (py - pad) <= cy <= (py + ph + pad):
+                    containing.append((float(pw * ph), p_idx))
+            if containing:
+                containing.sort(key=lambda pair: (pair[0], pair[1]))
+                panel_buckets[containing[0][1]].append(item)
+                continue
 
-    ordered: list[int] = []
-    for _anchor_cy, members in bands:
-        if right_to_left:
-            members_sorted = sorted(members, key=lambda item: (-item[1], item[2], item[0]))
-        else:
-            members_sorted = sorted(members, key=lambda item: (item[1], item[2], item[0]))
-        ordered.extend(item[0] for item in members_sorted)
+            best_p = -1
+            best_dist = float("inf")
+            for p_idx, panel in enumerate(sorted_panels):
+                pcx, pcy, _area = _panel_center_and_area(panel)
+                dist = ((cx - pcx) ** 2 + (cy - pcy) ** 2) ** 0.5
+                if dist < best_dist:
+                    best_dist = dist
+                    best_p = p_idx
+            if best_p >= 0 and best_dist <= 350.0:
+                panel_buckets[best_p].append(item)
+            else:
+                unmatched.append(item)
 
+        ordered: list[int] = []
+        for bucket in panel_buckets:
+            if bucket:
+                ordered.extend(_sort_valid_items_band_rtl(bucket, right_to_left=right_to_left))
+        if unmatched:
+            ordered.extend(_sort_valid_items_band_rtl(unmatched, right_to_left=right_to_left))
+        ordered.extend(invalid_indices)
+        return ordered
+
+    ordered = _sort_valid_items_band_rtl(valid_items, right_to_left=right_to_left)
     ordered.extend(invalid_indices)
     return ordered
 
@@ -172,7 +385,7 @@ def build_prev_context_turns(
             _root, _img_key, _entry, regions = _read_page_json(json_path)
         except Exception:
             continue
-        order = order_regions_for_reading(regions)
+        order = order_regions_for_reading(regions, image_path=image_path)
         rows: list[tuple[int, str, str]] = []
         for rid in order:
             if not (0 <= rid < len(regions)):
@@ -470,7 +683,7 @@ def export_manifest(
         _root, _img_key, _entry, regions = _read_page_json(json_path)
         page_meta: list[dict[str, Any]] = []
 
-        for region_id in order_regions_for_reading(regions):
+        for region_id in order_regions_for_reading(regions, image_path=image_path):
             if not (0 <= region_id < len(regions)):
                 continue
             region = regions[region_id]
@@ -843,4 +1056,85 @@ def apply_translations(
         "punct_filled": punct_filled,
         "original_txt_removed": original_txt_removed,
         "missing": missing,
+    }
+
+
+def audit_project_translations(
+    project: dict[str, Any],
+    *,
+    target_lang: str = "CHS",
+    page_indices: Optional[list[int]] = None,
+) -> dict[str, Any]:
+    """Audit translated regions for empty translations and residual Japanese kana."""
+    pages = project.get("pages") or []
+    if page_indices is None:
+        selected = list(range(len(pages)))
+    else:
+        selected = [int(i) for i in page_indices if 0 <= int(i) < len(pages)]
+
+    norm_target = str(target_lang or "CHS").strip().upper()
+    skip_kana_check = norm_target in {"JPN", "JA", "JP", "JAPANESE"}
+
+    pages_checked = 0
+    regions_checked = 0
+    empty_count = 0
+    residual_kana_count = 0
+    issues: list[dict[str, Any]] = []
+
+    for pidx in selected:
+        page = pages[pidx]
+        if not isinstance(page, dict):
+            continue
+        image_path = str(page.get("image_path") or "")
+        json_path = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(image_path)
+        if not json_path.is_file():
+            continue
+        try:
+            _root, _img_key, _entry, regions = _read_page_json(json_path)
+        except Exception:
+            continue
+        pages_checked += 1
+        for rid, reg in enumerate(regions):
+            if not isinstance(reg, dict):
+                continue
+            src = str(reg.get("text") or "").strip()
+            if not src or is_punctuation_only(src):
+                continue
+            regions_checked += 1
+            trans = str(reg.get("translation") or "").strip()
+            if not trans:
+                empty_count += 1
+                issues.append(
+                    {
+                        "page_index": pidx,
+                        "region_id": rid,
+                        "kind": "empty_translation",
+                        "source": src,
+                    }
+                )
+            elif not skip_kana_check:
+                matches = _RESIDUAL_KANA_RE.findall(trans)
+                if matches:
+                    residual_kana_count += 1
+                    issues.append(
+                        {
+                            "page_index": pidx,
+                            "region_id": rid,
+                            "kind": "residual_kana",
+                            "source": src,
+                            "translation": trans,
+                            "kana_matches": matches,
+                        }
+                    )
+
+    total_issues = empty_count + residual_kana_count
+    return {
+        "ok": total_issues == 0,
+        "target_lang": norm_target,
+        "pages_checked": pages_checked,
+        "regions_checked": regions_checked,
+        "empty_count": empty_count,
+        "residual_kana_count": residual_kana_count,
+        "total_issues": total_issues,
+        "issues": issues,
     }

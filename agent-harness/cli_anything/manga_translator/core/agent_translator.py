@@ -421,7 +421,10 @@ def _finalize_agent_session(
         },
     )
     _cleanup_session_files(project)
+    from cli_anything.manga_translator.core.manifest import audit_project_translations
+
     refresh_project_pages(project)
+    qa_report = audit_project_translations(project, target_lang=str(state.get("target_lang") or "CHS"))
 
     return {
         "ok": True,
@@ -434,6 +437,7 @@ def _finalize_agent_session(
         "extracted_terms_count": int(state.get("extracted_terms_count") or 0),
         "saved_glossary_path": saved_glossary_path,
         "log_file": state.get("log_file", ""),
+        "qa_report": qa_report,
     }
 
 

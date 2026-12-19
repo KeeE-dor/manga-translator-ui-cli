@@ -38,6 +38,7 @@ from cli_anything.manga_translator.core.glossary import (
 )
 from cli_anything.manga_translator.core.manifest import (
     apply_translations,
+    audit_project_translations,
     build_prev_context_turns,
     export_manifest,
     format_compact_tsv,
@@ -743,7 +744,10 @@ def run_concurrent_pipeline(
                         with project_lock:
                             _hj, _regs = _page_has_json_and_regions(pages[pidx])
                         if _hj and _regs:
-                            order = order_regions_for_reading(_regs)
+                            order = order_regions_for_reading(
+                                _regs,
+                                image_path=pages[pidx].get("image_path"),
+                            )
                             rank = {rid: pos for pos, rid in enumerate(order)}
                             p_uncached.sort(key=lambda item: rank.get(item[0], len(rank) + item[0]))
                             p_ulc = {rid: p_ulc[rid] for rid, _s in p_uncached}
@@ -1334,6 +1338,18 @@ def run_concurrent_pipeline(
 
     with project_lock:
         refresh_project_pages(project)
+        qa_report = audit_project_translations(project, target_lang=target_lang)
+
+    append_gemlatch_log(
+        log_path,
+        {
+            "event": "qa_audit",
+            "ok": qa_report.get("ok"),
+            "total_issues": qa_report.get("total_issues", 0),
+            "empty_count": qa_report.get("empty_count", 0),
+            "residual_kana_count": qa_report.get("residual_kana_count", 0),
+        },
+    )
 
     append_gemlatch_log(
         log_path,
@@ -1367,6 +1383,7 @@ def run_concurrent_pipeline(
         "rendered_paths": rendered_paths,
         "log_file": str(log_path) if log_path else "",
         "worker_log_file": worker_log_file,
+        "qa_report": qa_report,
         "stages": {
             "extract": {"ok": True, "processed": extracted_pages},
             translate_stage_key: {
@@ -1688,6 +1705,21 @@ def run_pipeline(
 
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False)
         summary["stages"]["apply"] = apply_res
+
+    qa_report = audit_project_translations(project, target_lang=target_lang)
+    summary["qa_report"] = qa_report
+    log_file_str = summary.get("log_file") or ""
+    if log_file_str:
+        append_gemlatch_log(
+            Path(log_file_str),
+            {
+                "event": "qa_audit",
+                "ok": qa_report.get("ok"),
+                "total_issues": qa_report.get("total_issues", 0),
+                "empty_count": qa_report.get("empty_count", 0),
+                "residual_kana_count": qa_report.get("residual_kana_count", 0),
+            },
+        )
 
     if inpaint:
         inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
