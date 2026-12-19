@@ -68,7 +68,7 @@ def _sort_panels_reading_order(
     # 1. Try clean horizontal gutter cut (top-to-bottom).
     y_cuts = sorted({b[1] for b in boxes} | {b[1] + b[3] for b in boxes})
     best_h_split: tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]] | None = None
-    best_h_gap = -1
+    best_h_gap = float("-inf")
     for split_y in y_cuts:
         top = [b for b in boxes if (b[1] + b[3]) <= split_y + tol_y]
         bot = [b for b in boxes if b[1] >= split_y - tol_y]
@@ -80,7 +80,7 @@ def _sort_panels_reading_order(
             continue
         top_max = max(b[1] + b[3] for b in top)
         bot_min = min(b[1] for b in bot)
-        gap = bot_min - top_max
+        gap = float(bot_min - top_max)
         if gap > best_h_gap:
             best_h_gap = gap
             best_h_split = (top, bot)
@@ -94,7 +94,7 @@ def _sort_panels_reading_order(
     # 2. Try clean vertical gutter cut (RTL or LTR).
     x_cuts = sorted({b[0] for b in boxes} | {b[0] + b[2] for b in boxes})
     best_v_split: tuple[list[tuple[int, int, int, int]], list[tuple[int, int, int, int]]] | None = None
-    best_v_gap = -1
+    best_v_gap = float("-inf")
     for split_x in x_cuts:
         left = [b for b in boxes if (b[0] + b[2]) <= split_x + tol_x]
         right = [b for b in boxes if b[0] >= split_x - tol_x]
@@ -106,7 +106,7 @@ def _sort_panels_reading_order(
             continue
         left_max = max(b[0] + b[2] for b in left)
         right_min = min(b[0] for b in right)
-        gap = right_min - left_max
+        gap = float(right_min - left_max)
         if gap > best_v_gap:
             best_v_gap = gap
             best_v_split = (left, right)
@@ -175,6 +175,7 @@ def detect_manga_panels(image_path: str | Path) -> list[tuple[int, int, int, int
                 continue
             candidates.append((int(x), int(y), int(w), int(h)))
 
+        candidates = list(dict.fromkeys(candidates))
         filtered: list[tuple[int, int, int, int]] = []
         for i, (x1, y1, w1, h1) in enumerate(candidates):
             r1, b1 = x1 + w1, y1 + h1
@@ -301,6 +302,12 @@ def order_regions_for_reading(
         unmatched: list[tuple[int, float, float, float]] = []
         pad = 4.0
 
+        p_min_x = min(p[0] for p in sorted_panels)
+        p_max_x = max(p[0] + p[2] for p in sorted_panels)
+        p_min_y = min(p[1] for p in sorted_panels)
+        p_max_y = max(p[1] + p[3] for p in sorted_panels)
+        edge_dist_limit = max(120.0, 0.15 * float(max(p_max_x - p_min_x, p_max_y - p_min_y)))
+
         for item in valid_items:
             _idx, cx, cy, _h = item
             containing: list[tuple[float, int]] = []
@@ -314,13 +321,14 @@ def order_regions_for_reading(
 
             best_p = -1
             best_dist = float("inf")
-            for p_idx, panel in enumerate(sorted_panels):
-                pcx, pcy, _area = _panel_center_and_area(panel)
-                dist = ((cx - pcx) ** 2 + (cy - pcy) ** 2) ** 0.5
+            for p_idx, (px, py, pw, ph) in enumerate(sorted_panels):
+                dx = max(float(px) - cx, 0.0, cx - float(px + pw))
+                dy = max(float(py) - cy, 0.0, cy - float(py + ph))
+                dist = (dx * dx + dy * dy) ** 0.5
                 if dist < best_dist:
                     best_dist = dist
                     best_p = p_idx
-            if best_p >= 0 and best_dist <= 350.0:
+            if best_p >= 0 and best_dist <= edge_dist_limit:
                 panel_buckets[best_p].append(item)
             else:
                 unmatched.append(item)
@@ -1076,6 +1084,7 @@ def audit_project_translations(
     skip_kana_check = norm_target in {"JPN", "JA", "JP", "JAPANESE"}
 
     pages_checked = 0
+    pages_skipped_missing_json = 0
     regions_checked = 0
     empty_count = 0
     residual_kana_count = 0
@@ -1088,6 +1097,7 @@ def audit_project_translations(
         image_path = str(page.get("image_path") or "")
         json_path = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(image_path)
         if not json_path.is_file():
+            pages_skipped_missing_json += 1
             continue
         try:
             _root, _img_key, _entry, regions = _read_page_json(json_path)
@@ -1132,6 +1142,7 @@ def audit_project_translations(
         "ok": total_issues == 0,
         "target_lang": norm_target,
         "pages_checked": pages_checked,
+        "pages_skipped_missing_json": pages_skipped_missing_json,
         "regions_checked": regions_checked,
         "empty_count": empty_count,
         "residual_kana_count": residual_kana_count,

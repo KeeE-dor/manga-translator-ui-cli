@@ -1338,7 +1338,7 @@ def run_concurrent_pipeline(
 
     with project_lock:
         refresh_project_pages(project)
-        qa_report = audit_project_translations(project, target_lang=target_lang)
+        qa_report = audit_project_translations(project, target_lang=target_lang, page_indices=selected_indices)
 
     append_gemlatch_log(
         log_path,
@@ -1706,7 +1706,8 @@ def run_pipeline(
         apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False)
         summary["stages"]["apply"] = apply_res
 
-    qa_report = audit_project_translations(project, target_lang=target_lang)
+    qa_page_indices = parse_pages_spec(pages_spec, len(project.get("pages") or [])) if pages_spec else None
+    qa_report = audit_project_translations(project, target_lang=target_lang, page_indices=qa_page_indices)
     summary["qa_report"] = qa_report
     log_file_str = summary.get("log_file") or ""
     if log_file_str:

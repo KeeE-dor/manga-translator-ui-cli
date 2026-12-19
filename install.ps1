@@ -115,7 +115,7 @@ if ($CondaCmd) {
 }
 
 Write-Host "Using Python: $PythonExe" -ForegroundColor Green
-Invoke-Checked $PythonExe @("-m", "pip", "install", "--upgrade", "pip") + $PipIndexArgs
+Invoke-Checked $PythonExe (@("-m", "pip", "install", "--upgrade", "pip") + $PipIndexArgs)
 
 # 2. Install PyTorch (unless -CliOnly or -SkipTorch)
 if (-not $CliOnly -and -not $SkipTorch) {

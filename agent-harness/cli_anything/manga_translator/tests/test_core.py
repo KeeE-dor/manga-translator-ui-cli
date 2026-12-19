@@ -3074,3 +3074,43 @@ def test_cli_text_qa_and_doctor_commands(tmp_path: Path) -> None:
     doc_json = json.loads(res_doc.output)
     assert "checks" in doc_json and "summary" in doc_json
 
+
+def test_round1_audit_regressions(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.doctor import _check_gemlatch
+    from cli_anything.manga_translator.core.manifest import (
+        _sort_panels_reading_order,
+        audit_project_translations,
+        order_regions_for_reading,
+    )
+
+    # 1. Touching/slightly-overlapping horizontal gutter (gap <= 0 within tol) still splits cleanly.
+    p_top = (0, 0, 1000, 302)
+    p_bot_r = (510, 300, 490, 600)
+    p_bot_l = (0, 300, 490, 600)
+    assert _sort_panels_reading_order([p_bot_l, p_bot_r, p_top], right_to_left=True) == [
+        p_top,
+        p_bot_r,
+        p_bot_l,
+    ]
+
+    # 2. High-res 4K page: exterior bubble near tall right panel edge matches right panel, not unmatched.
+    panels_4k = [(2000, 100, 1800, 3600), (100, 100, 1800, 3600)]
+    regs_4k = [
+        {"lines": [[[200, 200], [500, 200], [500, 400], [200, 400]]]},      # inside left panel
+        {"lines": [[[2900, 20], [3100, 20], [3100, 80], [2900, 80]]]},      # 20px above tall right panel edge (center is >1800px away)
+    ]
+    assert order_regions_for_reading(regs_4k, right_to_left=True, panels=panels_4k) == [1, 0]
+
+    # 3. audit_project_translations tracks pages_skipped_missing_json.
+    ch_dir = tmp_path / "ch_missing_json"
+    _write_dummy_image(ch_dir / "1.png")
+    proj = create_project([str(ch_dir)], profile="default")
+    rep = audit_project_translations(proj, target_lang="CHS")
+    assert rep["pages_checked"] == 0
+    assert rep["pages_skipped_missing_json"] == 1
+
+    # 4. _check_gemlatch handles malformed non-numeric port/cdp_port gracefully.
+    chk = _check_gemlatch({"via": "agent", "port": "bad", "cdp_port": "oops", "gemlatch_bin": "__nonexistent__"})
+    assert chk["status"] == "warn"
+
+

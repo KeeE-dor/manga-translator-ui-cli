@@ -151,16 +151,17 @@ def _check_torch_cuda() -> dict[str, Any]:
         }
         if cuda_ok:
             dev_count = int(torch.cuda.device_count())
-            gpu_name = str(torch.cuda.get_device_name(0))
-            props = torch.cuda.get_device_properties(0)
-            vram_gb = round(float(props.total_memory) / (1024 ** 3), 2)
-            details.update({"device_count": dev_count, "gpu_name": gpu_name, "vram_gb": vram_gb})
-            return _make_check(
-                "torch_cuda",
-                "ok",
-                f"PyTorch {version} + CUDA {details['cuda_version']} ({gpu_name}, {vram_gb} GB VRAM)",
-                details=details,
-            )
+            if dev_count > 0:
+                gpu_name = str(torch.cuda.get_device_name(0))
+                props = torch.cuda.get_device_properties(0)
+                vram_gb = round(float(props.total_memory) / (1024 ** 3), 2)
+                details.update({"device_count": dev_count, "gpu_name": gpu_name, "vram_gb": vram_gb})
+                return _make_check(
+                    "torch_cuda",
+                    "ok",
+                    f"PyTorch {version} + CUDA {details['cuda_version']} ({gpu_name}, {vram_gb} GB VRAM)",
+                    details=details,
+                )
         return _make_check(
             "torch_cuda",
             "warn",
@@ -305,8 +306,14 @@ def _check_api(root: Optional[Path]) -> dict[str, Any]:
 
 def _check_gemlatch(cli_cfg: dict[str, Any]) -> dict[str, Any]:
     effective_via = str(cli_cfg.get("via") or "agent").strip().lower()
-    port = int(cli_cfg.get("port") or 3006)
-    cdp_port = int(cli_cfg.get("cdp_port") or 9333)
+    try:
+        port = int(cli_cfg.get("port") or 3006)
+    except (TypeError, ValueError):
+        port = 3006
+    try:
+        cdp_port = int(cli_cfg.get("cdp_port") or 9333)
+    except (TypeError, ValueError):
+        cdp_port = 9333
     gemlatch_bin = cli_cfg.get("gemlatch_bin")
     try:
         binary = find_gemlatch_binary(gemlatch_bin)

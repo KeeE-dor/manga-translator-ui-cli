@@ -424,7 +424,12 @@ def _finalize_agent_session(
     from cli_anything.manga_translator.core.manifest import audit_project_translations
 
     refresh_project_pages(project)
-    qa_report = audit_project_translations(project, target_lang=str(state.get("target_lang") or "CHS"))
+    qa_selected = state.get("selected_indices")
+    qa_report = audit_project_translations(
+        project,
+        target_lang=str(state.get("target_lang") or "CHS"),
+        page_indices=list(qa_selected) if isinstance(qa_selected, list) else None,
+    )
 
     return {
         "ok": True,
