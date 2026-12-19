@@ -392,12 +392,12 @@ def run_concurrent_pipeline(
     total_pages = len(selected_indices)
     merged_cfg = deep_merge_dict(project.get("config_overrides") or {}, {})
 
-    prompt_instructions = load_prompt_instructions(prompt_file)
     repo_root: Optional[Path] = None
     try:
         repo_root = find_repo_root()
     except Exception:
         repo_root = None
+    prompt_instructions = load_prompt_instructions(prompt_file, repo_root=repo_root)
     resolved_prompt = resolve_default_prompt_file(prompt_file, repo_root=repo_root)
     cfg_lb_enabled, cfg_lb_prompt = _load_semantic_linebreak_config(repo_root)
     use_semantic_lb = cfg_lb_enabled if semantic_linebreak is None else bool(semantic_linebreak)
@@ -437,7 +437,6 @@ def run_concurrent_pipeline(
     effective_ctx_size = (
         load_context_size_default(repo_root) if context_size is None else max(0, int(context_size))
     )
-    translation_cache: dict[str, str] = {}
     cache_hits = 0
     extracted_pages = 0
     translated_pages = 0
@@ -445,18 +444,6 @@ def run_concurrent_pipeline(
     rendered_paths: list[str] = []
     skipped_pages: list[dict[str, Any]] = []
     failed_pages: list[dict[str, Any]] = []
-
-    # Pre-seed cache from any already-translated regions in project.
-    with project_lock:
-        for page in pages:
-            has_j, regs = _page_has_json_and_regions(page)
-            if not has_j:
-                continue
-            for reg in regs:
-                src = str(reg.get("text") or "").strip()
-                tr = str(reg.get("translation") or "").strip()
-                if src and tr:
-                    translation_cache.setdefault(src, tr)
 
     to_extract: list[int] = []
     translate_queue: queue.Queue[Optional[int]] = queue.Queue()
@@ -488,17 +475,10 @@ def run_concurrent_pipeline(
                 render_queue.put(pidx)
 
     def _apply_page_patch(pidx: int, page_patch_map: dict[int, Any]) -> None:
-        nonlocal cache_hits
         merged_p: dict[str, Any] = {"dedup": {}, "pages": {pidx: page_patch_map}}
         with project_lock:
             if page_patch_map:
                 apply_translations(project, merged_p, keep_original_txt=False, postprocess=True)
-            _, updated_regs = _page_has_json_and_regions(pages[pidx])
-            for reg in updated_regs:
-                src = str(reg.get("text") or "").strip()
-                tr = str(reg.get("translation") or "").strip()
-                if src and tr:
-                    translation_cache[src] = tr
 
     def _translate_single_page_fallback(
         fpidx: int,
@@ -1518,14 +1498,19 @@ def run_pipeline(
 
     if mode == "builtin":
         indices, image_paths = _select_image_paths(project, pages_spec)
-        if inpaint:
-            inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
-            summary["stages"]["inpaint"] = inp_res
         if no_render:
             ext_res = run_extract(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
             summary["stages"]["extract"] = ext_res
-            summary["ok"] = bool(ext_res.get("ok"))
+            if inpaint:
+                inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+                summary["stages"]["inpaint"] = inp_res
+                summary["ok"] = bool(ext_res.get("ok")) and bool(inp_res.get("ok"))
+            else:
+                summary["ok"] = bool(ext_res.get("ok"))
             return summary
+        if inpaint:
+            inp_res = run_inpaint(project, pages_spec=pages_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+            summary["stages"]["inpaint"] = inp_res
         preset_cfg = EXPORT_PRESETS.get(preset, EXPORT_PRESETS["chinese_png"])
         effective_chinese = False if output_dir else preset_cfg["save_to_chinese_dir"]
         overrides = deep_merge_dict(

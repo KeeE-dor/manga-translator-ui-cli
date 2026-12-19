@@ -252,7 +252,6 @@ def _build_batch_descriptor(
     batches: list[list[int]] = state["batches"]
     page_indices = batches[batch_idx]
     use_semantic_lb = bool(state.get("semantic_linebreak", False))
-    cache: dict[str, str] = state.setdefault("translation_cache", {})
 
     page_rows: dict[int, list[tuple[int, str]]] = {}
     page_line_counts: dict[int, dict[int, int]] = {}
@@ -553,7 +552,6 @@ def start_agent_session(
             "batches": batches,
             "current_batch_index": 0,
             "session_glossary_data": sg.export_data(),
-            "translation_cache": _seed_cache_from_project(project),
             "cache_hits": 0,
             "extracted_terms_count": 0,
             "completed_pages": list(already_translated_pages),
@@ -636,7 +634,6 @@ def start_agent_session(
         "batches": batches,
         "current_batch_index": 0,
         "session_glossary_data": sg.export_data(),
-        "translation_cache": _seed_cache_from_project(project),
         "cache_hits": 0,
         "extracted_terms_count": 0,
         "completed_pages": [],
@@ -829,24 +826,7 @@ def submit_agent_batch(
 
     apply_receipt = apply_translations(project, final_patch, keep_original_txt=False, postprocess=True)
 
-    cache: dict[str, str] = state.setdefault("translation_cache", {})
     batch_pages_list = batches[idx]
-    for pidx in batch_pages_list:
-        page = (project.get("pages") or [])[pidx]
-        img_path = str(page.get("image_path") or "")
-        json_path = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(img_path)
-        if json_path.is_file():
-            try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
-                entry = next(iter(data.values()))
-                regs = entry.get("regions", []) if isinstance(entry, dict) else []
-                for reg in regs:
-                    src = str(reg.get("text") or "").strip()
-                    tr = str(reg.get("translation") or "").strip()
-                    if src and tr:
-                        cache[src] = tr
-            except Exception:
-                pass
 
     batch_rendered: list[str] = []
     batch_spec = ",".join(str(i) for i in batch_pages_list)

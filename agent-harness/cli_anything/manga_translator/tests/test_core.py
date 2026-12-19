@@ -2662,3 +2662,156 @@ def test_agent_concurrent_resume_enqueues_skipped_translated_batch_for_render(tm
     assert receipt["ok"] is True
     assert receipt["pages"] == [1]
     assert enqueued_renders == [[0]]
+
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for GemLatch recon audit (12 bugs)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_config_set_via_api_and_config_file_exclusivity(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.cli_config import validate_cli_mode_exclusivity
+    from cli_anything.manga_translator.manga_translator_cli import cli
+
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.manga_translator_cli.load_cli_config",
+        lambda: {"via": "agent", "self_translate": True},
+    )
+    saved_cfgs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.manga_translator_cli.save_cli_config",
+        lambda cfg: (saved_cfgs.append(dict(cfg)) or (repo / "config" / "cli_config.json")),
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["--json", "config", "cli-set", "via", "api"])
+    assert res.exit_code == 0, res.output
+    assert saved_cfgs and saved_cfgs[0]["via"] == "api" and saved_cfgs[0]["self_translate"] is False
+
+    # Config-file exclusivity must reject via='api' + self_translate=True
+    with pytest.raises(ValueError):
+        validate_cli_mode_exclusivity(
+            via="api",
+            self_translate=True,
+            via_from_cli=False,
+            self_translate_from_cli=False,
+        )
+
+
+def test_builtin_no_render_inpaint_runs_extract_before_inpaint(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core import export as exp_mod
+
+    ch_dir = tmp_path / "builtin_order"
+    _write_dummy_image(ch_dir / "1.png")
+    proj = create_project([str(ch_dir)], name="builtin_order")
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        exp_mod,
+        "run_extract",
+        lambda *a, **kw: (order.append("extract") or {"ok": True, "processed": 1}),
+    )
+    monkeypatch.setattr(
+        exp_mod,
+        "run_inpaint",
+        lambda *a, **kw: (order.append("inpaint") or {"ok": True, "processed": 1}),
+    )
+
+    res = exp_mod.run_pipeline(proj, via="builtin", inpaint=True, no_render=True)
+    assert res["ok"] is True
+    assert order == ["extract", "inpaint"]
+
+
+def test_persistent_worker_resets_proc_on_timeout() -> None:
+    from cli_anything.manga_translator.utils.manga_backend import PersistentBackendWorker
+
+    worker = PersistentBackendWorker()
+    killed: list[bool] = []
+
+    class _HungProc:
+        def __init__(self) -> None:
+            self.stdin = self
+            self.stdout = self
+
+        def poll(self):
+            return None
+
+        def write(self, _s: str) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def readline(self) -> str:
+            import time as _t
+            _t.sleep(0.5)
+            return ""
+
+        def kill(self) -> None:
+            killed.append(True)
+
+        def wait(self, timeout=None) -> int:
+            return -9
+
+    worker._proc = _HungProc()
+    worker._log_file = Path("dummy.log")
+    res = worker.run_stage("extract", ["a.png"], timeout_sec=0.05)
+    assert res["ok"] is False
+    assert "timed out" in res["error"]
+    assert killed == [True]
+    assert worker._proc is None
+
+
+def test_translate_via_api_clears_glossary_in_finally_on_exception(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.api_translator import ApiTranslateError, translate_via_api
+
+    ch_dir = tmp_path / "api_finally_book"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "太郎だよ", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "次ページ", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], name="api_finally_book")
+    manifest = export_manifest(proj, dedup=False, skip_punct=True)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-finally-test")
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.core.api_translator._load_dotenv_best_effort",
+        lambda _root=None: None,
+    )
+    calls = 0
+
+    def fake_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180, context_turns=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "summary": (
+                    "<<<TRANSLATIONS_START>>>\n#P0\n0\t我是太郎\n<<<TRANSLATIONS_END>>>\n"
+                    "<<<NEW_TERMS_START>>>\nPerson\t太郎\t太郎\n<<<NEW_TERMS_END>>>"
+                ),
+                "provider": "openai",
+                "model": "gpt-4o",
+                "slot": 1,
+            }
+        raise ApiTranslateError("auth expired", error="api_auth_error", exit_code=2)
+
+    save_dir = tmp_path / "repo"
+    (save_dir / "dict" / "glossaries").mkdir(parents=True)
+    with pytest.raises(ApiTranslateError):
+        translate_via_api(
+            proj,
+            manifest,
+            batch_pages=1,
+            prompt_file="",
+            extract_glossary=True,
+            save_glossary=True,
+            save_glossary_name="saved_on_abort",
+            api_provider="openai",
+            call_fn=fake_call,
+            repo_root=save_dir,
+        )
+    # Glossary extracted from batch 1 must have been persisted in finally: despite batch 2 auth error
+    assert (save_dir / "dict" / "glossaries" / "saved_on_abort.yaml").is_file()

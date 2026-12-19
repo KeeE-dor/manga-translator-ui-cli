@@ -481,8 +481,8 @@ def config_cli_set(state: _CliState, key: str, value: str) -> None:
     parsed = _parse_cli_value(value)
     if key == "via":
         norm_via = str(parsed or "").strip().lower()
-        if norm_via not in {"gemlatch", "agent", "cmd", "builtin"}:
-            raise click.UsageError(f"Invalid via '{norm_via}'. Expected gemlatch, agent, cmd, or builtin.")
+        if norm_via not in {"gemlatch", "agent", "api", "cmd", "builtin"}:
+            raise click.UsageError(f"Invalid via '{norm_via}'. Expected gemlatch, agent, api, cmd, or builtin.")
         cfg["via"] = norm_via
         cfg["self_translate"] = norm_via == "agent"
     elif key == "self_translate":
@@ -759,6 +759,7 @@ def translate_api_cmd(
         skip_punct=True,
     )
     batch_apply_receipts: list[dict[str, Any]] = []
+    snapshot_taken = False
 
     def _apply_batch_immediately(
         batch_idx: int,
@@ -766,6 +767,7 @@ def translate_api_cmd(
         batch_patch: dict[str, Any],
         missing_info: dict[str, Any],
     ) -> None:
+        nonlocal snapshot_taken
         if no_apply or state.dry_run:
             return
         has_any = bool(batch_patch.get("dedup")) or any(
@@ -777,9 +779,10 @@ def translate_api_cmd(
             proj,
             batch_patch,
             keep_original_txt=keep_original_txt,
-            session=state.session if batch_idx == 1 else None,
+            session=state.session if not snapshot_taken else None,
             postprocess=True,
         )
+        snapshot_taken = True
         state.session.mark_modified(True)
         batch_apply_receipts.append(receipt)
         click.echo(
@@ -881,6 +884,7 @@ def translate_gemlatch_cmd(
         skip_punct=True,
     )
     batch_apply_receipts: list[dict[str, Any]] = []
+    snapshot_taken = False
 
     def _apply_batch_immediately(
         batch_idx: int,
@@ -888,6 +892,7 @@ def translate_gemlatch_cmd(
         batch_patch: dict[str, Any],
         missing_info: dict[str, Any],
     ) -> None:
+        nonlocal snapshot_taken
         if no_apply or state.dry_run:
             return
         has_any = bool(batch_patch.get("dedup")) or any(
@@ -899,8 +904,9 @@ def translate_gemlatch_cmd(
             proj,
             batch_patch,
             keep_original_txt=keep_original_txt,
-            session=state.session if batch_idx == 1 else None,
+            session=state.session if not snapshot_taken else None,
         )
+        snapshot_taken = True
         state.session.mark_modified(True)
         batch_apply_receipts.append(receipt)
         click.echo(

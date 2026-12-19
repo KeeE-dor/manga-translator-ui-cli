@@ -131,9 +131,9 @@ def validate_cli_mode_exclusivity(
     explicit_gl = list(explicit_gemlatch_opts or [])
 
     if norm_via == "api":
-        if self_translate_from_cli and self_translate:
+        if self_translate and (self_translate_from_cli or not via_from_cli):
             raise ValueError(
-                "--self-translate cannot be combined with --via api; direct API mode and Agent self-translation are mutually exclusive."
+                "--self-translate / self_translate=true cannot be combined with --via api; direct API mode and Agent self-translation are mutually exclusive."
             )
         if explicit_gl:
             flags = ", ".join(f"--{k.replace('_', '-')}" for k in sorted(explicit_gl))
@@ -164,9 +164,9 @@ def validate_cli_mode_exclusivity(
         self_translate = norm_via == "agent"
     else:
         # Both came from config file: enforce consistency
-        if self_translate and norm_via == "gemlatch":
+        if self_translate and norm_via != "agent":
             raise ValueError(
-                "Invalid CLI config: 'via': 'gemlatch' and 'self_translate': true are mutually exclusive. "
+                f"Invalid CLI config: 'via': '{norm_via}' and 'self_translate': true are mutually exclusive. "
                 "Set either via='agent' + self_translate=true, or via='gemlatch' + self_translate=false."
             )
         if norm_via == "agent":

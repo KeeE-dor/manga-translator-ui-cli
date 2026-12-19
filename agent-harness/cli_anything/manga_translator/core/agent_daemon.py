@@ -737,6 +737,20 @@ def start_daemon(
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
+    if effective_root is not None and effective_root.exists():
+        popen_kwargs["cwd"] = str(effective_root)
+    env = os.environ.copy()
+    py_paths: list[str] = []
+    if effective_root is not None:
+        py_paths.append(str(effective_root))
+        harness_dir = effective_root / "agent-harness"
+        if harness_dir.is_dir():
+            py_paths.append(str(harness_dir))
+    if py_paths:
+        existing = env.get("PYTHONPATH", "")
+        parts = py_paths + ([existing] if existing else [])
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(parts))
+    popen_kwargs["env"] = env
     if os.name == "nt":
         creationflags = (
             getattr(subprocess, "DETACHED_PROCESS", 0)

@@ -394,10 +394,11 @@ def _throttle_rpm(key: str, max_rpm: int) -> None:
     with _RPM_LOCK:
         now = time.monotonic()
         last = _RPM_LAST_TS.get(key, 0.0)
-        wait = min_interval - (now - last)
-        if wait > 0:
-            time.sleep(wait)
-        _RPM_LAST_TS[key] = time.monotonic()
+        next_ts = max(now, last + min_interval)
+        wait = next_ts - now
+        _RPM_LAST_TS[key] = next_ts
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _order_candidates(settings: ApiRuntimeSettings) -> list[dict[str, Any]]:
@@ -938,134 +939,135 @@ def translate_via_api(
         load_context_size_default(effective_root) if context_size is None else max(0, int(context_size))
     )
 
-    with tempfile.TemporaryDirectory(prefix="mtu_api_mm_") as mm_tmp:
-        mm_dir = Path(mm_tmp)
-        for idx, batch in enumerate(batches, start=1):
-            batch_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
-            batch_texts = list((batch.get("dedup_entries") or {}).values()) + [
-                t for rows in (batch.get("pages") or {}).values() for _rid, t in rows
-            ]
-            attachments: list[str] = []
-            if multimodal:
-                attachments = _prepare_batch_attachments(project, batch, mm_dir, max_size=multimodal_max_size)
+    saved_glossary_path = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="mtu_api_mm_") as mm_tmp:
+            mm_dir = Path(mm_tmp)
+            for idx, batch in enumerate(batches, start=1):
+                batch_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
+                batch_texts = list((batch.get("dedup_entries") or {}).values()) + [
+                    t for rows in (batch.get("pages") or {}).values() for _rid, t in rows
+                ]
+                attachments: list[str] = []
+                if multimodal:
+                    attachments = _prepare_batch_attachments(project, batch, mm_dir, max_size=multimodal_max_size)
 
-            batch_page_keys = sorted(int(k) for k in (batch.get("pages") or {}).keys())
-            ctx_turns = (
-                build_prev_context_turns(project, min(batch_page_keys), context_size=effective_ctx_size)
-                if (batch_page_keys and effective_ctx_size > 0)
-                else []
-            )
-
-            cur_batch = batch
-            last_refusal = False
-            missing_info: dict[str, Any] = {"missing_dedup": [], "missing_regions": [], "missing_count": 0}
-
-            for attempt in range(max(0, int(max_retries)) + 1):
-                matched_gl = session_glossary.match_for_texts(batch_texts)
-                sys_prompt, usr_prompt = build_api_prompts(
-                    cur_batch,
-                    target_lang=target_lang,
-                    prompt_instructions=prompt_instructions,
-                    glossary=matched_gl,
-                    batch_index=idx,
-                    total_batches=len(batches),
-                    is_retry=(attempt > 0),
-                    line_break_instructions=lb_instructions,
-                    multimodal=bool(attachments and attempt == 0),
-                    extract_glossary=use_extract_glossary,
+                batch_page_keys = sorted(int(k) for k in (batch.get("pages") or {}).keys())
+                ctx_turns = (
+                    build_prev_context_turns(project, min(batch_page_keys), context_size=effective_ctx_size)
+                    if (batch_page_keys and effective_ctx_size > 0)
+                    else []
                 )
-                append_gemlatch_log(
-                    log_path,
-                    {
-                        "event": "api_batch_request",
-                        "batch": idx,
-                        "total_batches": len(batches),
-                        "attempt": attempt,
-                        "region_count": cur_batch.get("region_count", 0),
-                        "attachments": len(attachments) if attempt == 0 else 0,
-                    },
-                )
-                try:
-                    report = caller(
-                        sys_prompt,
-                        usr_prompt,
-                        settings=settings,
-                        attach_files=(attachments if (attachments and attempt == 0) else None),
-                        timeout_sec=timeout_sec,
-                        context_turns=ctx_turns or None,
+
+                cur_batch = batch
+                last_refusal = False
+                missing_info: dict[str, Any] = {"missing_dedup": [], "missing_regions": [], "missing_count": 0}
+
+                for attempt in range(max(0, int(max_retries)) + 1):
+                    matched_gl = session_glossary.match_for_texts(batch_texts)
+                    sys_prompt, usr_prompt = build_api_prompts(
+                        cur_batch,
+                        target_lang=target_lang,
+                        prompt_instructions=prompt_instructions,
+                        glossary=matched_gl,
+                        batch_index=idx,
+                        total_batches=len(batches),
+                        is_retry=(attempt > 0),
+                        line_break_instructions=lb_instructions,
+                        multimodal=bool(attachments and attempt == 0),
+                        extract_glossary=use_extract_glossary,
                     )
-                except ApiTranslateError as exc:
                     append_gemlatch_log(
                         log_path,
                         {
-                            "event": "api_batch_error",
+                            "event": "api_batch_request",
                             "batch": idx,
+                            "total_batches": len(batches),
                             "attempt": attempt,
-                            "error": exc.error,
-                            "refusal": exc.refusal,
-                            "message": str(exc)[:500],
+                            "region_count": cur_batch.get("region_count", 0),
+                            "attachments": len(attachments) if attempt == 0 else 0,
                         },
                     )
-                    if exc.error in {"api_config_error", "api_auth_error"}:
-                        raise
-                    last_refusal = last_refusal or exc.refusal or _is_moderation_refusal(str(exc))
-                    if not skip_on_refusal and attempt >= max(0, int(max_retries)):
-                        raise
-                    continue
+                    try:
+                        report = caller(
+                            sys_prompt,
+                            usr_prompt,
+                            settings=settings,
+                            attach_files=(attachments if (attachments and attempt == 0) else None),
+                            timeout_sec=timeout_sec,
+                            context_turns=ctx_turns or None,
+                        )
+                    except ApiTranslateError as exc:
+                        append_gemlatch_log(
+                            log_path,
+                            {
+                                "event": "api_batch_error",
+                                "batch": idx,
+                                "attempt": attempt,
+                                "error": exc.error,
+                                "refusal": exc.refusal,
+                                "message": str(exc)[:500],
+                            },
+                        )
+                        if exc.error in {"api_config_error", "api_auth_error"}:
+                            raise
+                        last_refusal = last_refusal or exc.refusal or _is_moderation_refusal(str(exc))
+                        if not skip_on_refusal and attempt >= max(0, int(max_retries)):
+                            raise
+                        continue
 
-                if use_extract_glossary:
-                    extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
-                block = extract_translation_block(report)
-                parsed = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
-                _merge_patch(batch_patch, parsed)
-                missing_info = find_missing_entries(batch, batch_patch)
-                append_gemlatch_log(
-                    log_path,
-                    {
-                        "event": "api_batch_response",
-                        "batch": idx,
-                        "attempt": attempt,
-                        "has_block": bool(block),
-                        "missing_count": missing_info["missing_count"],
-                        "slot": report.get("slot") if isinstance(report, dict) else None,
-                    },
-                )
-                if missing_info["missing_count"] == 0:
-                    break
-                cur_batch = _build_subset_batch(batch, missing_info)
-
-            if missing_info["missing_count"] > 0:
-                if skip_on_refusal:
-                    skipped_batches.append(
+                    if use_extract_glossary:
+                        extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(report))
+                    block = extract_translation_block(report)
+                    parsed = parse_patch_text(block) if block else {"dedup": {}, "pages": {}}
+                    _merge_patch(batch_patch, parsed)
+                    missing_info = find_missing_entries(batch, batch_patch)
+                    append_gemlatch_log(
+                        log_path,
                         {
+                            "event": "api_batch_response",
                             "batch": idx,
-                            "pages": sorted((batch.get("pages") or {}).keys()),
+                            "attempt": attempt,
+                            "has_block": bool(block),
                             "missing_count": missing_info["missing_count"],
-                            "refusal": last_refusal,
-                        }
+                            "slot": report.get("slot") if isinstance(report, dict) else None,
+                        },
                     )
-                else:
-                    raise ApiTranslateError(
-                        f"API batch {idx}/{len(batches)} still missing {missing_info['missing_count']} entries after {max_retries} retries.",
-                        error="api_incomplete_translation",
-                        exit_code=2,
-                        details={"batch": idx, "missing": missing_info},
-                    )
+                    if missing_info["missing_count"] == 0:
+                        break
+                    cur_batch = _build_subset_batch(batch, missing_info)
 
-            _merge_patch(combined_patch, batch_patch)
-            if on_batch_done is not None:
-                on_batch_done(idx, len(batches), batch_patch, missing_info)
+                if missing_info["missing_count"] > 0:
+                    if skip_on_refusal:
+                        skipped_batches.append(
+                            {
+                                "batch": idx,
+                                "pages": sorted((batch.get("pages") or {}).keys()),
+                                "missing_count": missing_info["missing_count"],
+                                "refusal": last_refusal,
+                            }
+                        )
+                    else:
+                        raise ApiTranslateError(
+                            f"API batch {idx}/{len(batches)} still missing {missing_info['missing_count']} entries after {max_retries} retries.",
+                            error="api_incomplete_translation",
+                            exit_code=2,
+                            details={"batch": idx, "missing": missing_info},
+                        )
 
-    saved_glossary_path = ""
-    if save_glossary and session_glossary.count() > 0:
-        pages_list = project.get("pages") or []
-        default_name = save_glossary_name or (
-            Path(pages_list[0]["image_path"]).expanduser().resolve().parent.name
-            if pages_list and pages_list[0].get("image_path")
-            else (project.get("name") or "auto_glossary")
-        )
-        saved_glossary_path = str(session_glossary.save_to(str(default_name), repo_root=effective_root))
-    session_glossary.clear()
+                _merge_patch(combined_patch, batch_patch)
+                if on_batch_done is not None:
+                    on_batch_done(idx, len(batches), batch_patch, missing_info)
+    finally:
+        if save_glossary and session_glossary.count() > 0:
+            pages_list = project.get("pages") or []
+            default_name = save_glossary_name or (
+                Path(pages_list[0]["image_path"]).expanduser().resolve().parent.name
+                if pages_list and pages_list[0].get("image_path")
+                else (project.get("name") or "auto_glossary")
+            )
+            saved_glossary_path = str(session_glossary.save_to(str(default_name), repo_root=effective_root))
+        session_glossary.clear()
 
     full_missing = find_missing_entries(
         {

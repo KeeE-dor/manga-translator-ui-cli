@@ -1278,6 +1278,21 @@ def translate_via_gemlatch(
                             reason = "moderation_refusal" if f_refusal else "no_translation_returned"
                             _record_skipped_batch(batch_idx, f_batch, f"{reason} (after {f_attempts} retries)")
                     missing_info = find_missing_entries(batch, batch_patch)
+                    existing_dedup = set(final_missing_dedup)
+                    for item in missing_info["missing_dedup"]:
+                        key = item if isinstance(item, str) else json.dumps(item, sort_keys=True, ensure_ascii=False)
+                        if key not in existing_dedup:
+                            existing_dedup.add(key)
+                            final_missing_dedup.append(item)
+                    existing_regions = {
+                        (r.get("page"), r.get("index")) if isinstance(r, dict) else (tuple(r) if isinstance(r, list) else r)
+                        for r in final_missing_regions
+                    }
+                    for r in missing_info["missing_regions"]:
+                        rkey = (r.get("page"), r.get("index")) if isinstance(r, dict) else (tuple(r) if isinstance(r, list) else r)
+                        if rkey not in existing_regions:
+                            existing_regions.add(rkey)
+                            final_missing_regions.append(r)
             else:
                 while missing_info["missing_count"] > 0 and retry_round < max(0, int(max_retries)):
                     retry_round += 1
@@ -1401,8 +1416,21 @@ def translate_via_gemlatch(
                 _record_skipped_batch(batch_idx, batch, f"{reason} (after {retry_round} retries)")
                 continue
 
-            final_missing_dedup.extend(missing_info["missing_dedup"])
-            final_missing_regions.extend(missing_info["missing_regions"])
+            existing_dedup = set(final_missing_dedup)
+            for item in missing_info["missing_dedup"]:
+                key = item if isinstance(item, str) else json.dumps(item, sort_keys=True, ensure_ascii=False)
+                if key not in existing_dedup:
+                    existing_dedup.add(key)
+                    final_missing_dedup.append(item)
+            existing_regions = {
+                (r.get("page"), r.get("index")) if isinstance(r, dict) else (tuple(r) if isinstance(r, list) else r)
+                for r in final_missing_regions
+            }
+            for r in missing_info["missing_regions"]:
+                rkey = (r.get("page"), r.get("index")) if isinstance(r, dict) else (tuple(r) if isinstance(r, list) else r)
+                if rkey not in existing_regions:
+                    existing_regions.add(rkey)
+                    final_missing_regions.append(r)
 
             if callable(on_batch_done):
                 on_batch_done(batch_idx, len(batches), batch_patch, missing_info)

@@ -101,7 +101,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 88 项单元测试
+- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 92 项单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册

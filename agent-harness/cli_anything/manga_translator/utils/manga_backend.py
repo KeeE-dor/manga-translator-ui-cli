@@ -563,6 +563,15 @@ class PersistentBackendWorker:
             try:
                 raw_json = result_queue.get(timeout=timeout_sec)
             except queue.Empty:
+                # Terminate poisoned worker so subsequent calls respawn cleanly instead of reading late stdout.
+                proc = self._proc
+                self._proc = None
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
                 return {
                     "ok": False,
                     "stage": stage,

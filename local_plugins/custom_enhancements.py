@@ -2039,9 +2039,10 @@ def _patch_translation_service_module(mod: Any) -> bool:
         return False
 
     async def _hooked_translate_batch(self, *args, **kwargs):
-        need_session = not _SESSION_GLOSSARY_ACTIVE
-        if need_session:
-            begin_glossary_session(source_hint="editor_batch")
+        with _GLOSSARY_LOCK:
+            need_session = not _SESSION_GLOSSARY_ACTIVE
+            if need_session:
+                begin_glossary_session(source_hint="editor_batch")
         try:
             return await orig_translate_batch(self, *args, **kwargs)
         finally:
