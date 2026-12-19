@@ -197,7 +197,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 | `--batch-pages` | `5` | 每批合并发送的页数；失败/风控时自动降级为逐页发送 |
 | `--context-size` | 跟随 `config.json`（默认 `3`） | 跨批次/新会话附带的前 N 页已译上文回顾（`api` 走真实多轮消息，`gemlatch`/`agent` 附带只读上文；传 `0` 关闭） |
 | `--max-retries` | `3` | 单页失败/漏行/拒答时的独立重试次数 |
-| `--prompt-file` | `dict/日漫翻译提示词.yaml`（存在时） | 自定义提示词路径（只读，不读取也不写回术语表），传 `""` 可禁用默认提示词 |
+| `--prompt-file` | `dict/system_prompt_hq.yaml`（存在时） | 自定义提示词路径（只读，不读取也不写回术语表），传 `""` 可禁用默认提示词 |
 | `--glossary` | 空（不加载） | 指定 `dict/glossaries/` 下的独立术语表名称或路径；不传则从空白开始 |
 | `--extract-glossary / --no-extract-glossary` | 跟随 `config.json` | 翻译过程中自动提取新人名/专有名词并在本次会话内供后续批次使用 |
 | `--save-glossary / --no-save-glossary` | `no-save-glossary` | 默认翻译完成后销毁临时术语表；开启后保存到 `dict/glossaries/<名称>.yaml` |

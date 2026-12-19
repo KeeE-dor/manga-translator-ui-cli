@@ -807,7 +807,8 @@ def build_api_prompts(
             "with TSV rows `Category\\tOriginal\\tTranslation` (Category in: Person, Location, Org, Item, Skill, Work)."
         )
     if prompt_instructions.strip():
-        sys_parts.append(f"\nTRANSLATION GUIDELINES:\n{prompt_instructions.strip()}")
+        rendered_prompt = prompt_instructions.strip().replace("{{{target_lang}}}", target_lang)
+        sys_parts.append(f"\nTRANSLATION GUIDELINES:\n{rendered_prompt}")
     if line_break_instructions.strip():
         sys_parts.append(f"\nSEMANTIC LINE-BREAK RULES ([BR]):\n{line_break_instructions.strip()}")
     if glossary:

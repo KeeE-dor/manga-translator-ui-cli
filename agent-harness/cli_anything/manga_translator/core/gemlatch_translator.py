@@ -164,14 +164,14 @@ def check_gemlatch_health(port: int = 3006, timeout_sec: float = 5.0) -> dict[st
     }
 
 
-_DEFAULT_PROMPT_FILENAME = "日漫翻译提示词.yaml"
+_DEFAULT_PROMPT_FILENAME = "system_prompt_hq.yaml"
 
 
 def resolve_default_prompt_file(
     prompt_file: Optional[str],
     repo_root: Optional[Path] = None,
 ) -> Optional[str]:
-    """Return explicit ``prompt_file`` or fall back to ``dict/日漫翻译提示词.yaml`` if present.
+    """Return explicit ``prompt_file`` or fall back to ``dict/system_prompt_hq.yaml`` if present.
 
     Passing an empty string ``""`` explicitly disables the default prompt file.
     """
@@ -515,7 +515,8 @@ def _build_task_prompt(
         )
         parts = [header]
         if prompt_instructions:
-            parts.append(f"STYLE / TRANSLATION GUIDELINES:\n{prompt_instructions}\n")
+            rendered_prompt = prompt_instructions.replace("{{{target_lang}}}", target_lang)
+            parts.append(f"STYLE / TRANSLATION GUIDELINES:\n{rendered_prompt}\n")
         if use_lb:
             parts.append(f"SEMANTIC LINE-BREAK RULES ([BR]):\n{line_break_instructions}\n")
         if glossary:

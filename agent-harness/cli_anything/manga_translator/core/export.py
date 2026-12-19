@@ -757,13 +757,8 @@ def run_concurrent_pipeline(
                     p_uncached: list[tuple[int, str]] = []
                     p_ulc: dict[int, int] = {}
                     for rid, src in rows_tuples:
-                        key = src.strip()
-                        if len(key) >= MIN_CACHE_TEXT_LEN and key in translation_cache:
-                            p_cached[rid] = {"translation": translation_cache[key]}
-                            cache_hits += 1
-                        else:
-                            p_uncached.append((rid, src))
-                            p_ulc[rid] = lc_map[rid]
+                        p_uncached.append((rid, src))
+                        p_ulc[rid] = lc_map[rid]
                     if p_uncached:
                         with project_lock:
                             _hj, _regs = _page_has_json_and_regions(pages[pidx])

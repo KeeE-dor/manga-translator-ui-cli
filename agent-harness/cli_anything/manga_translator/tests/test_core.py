@@ -2435,10 +2435,30 @@ def test_prev_context_turns_and_api_multiturn_injection(tmp_path: Path) -> None:
     assert gem_roles == ["user", "model", "user", "model", "user"]
 
 
-def test_short_phrase_static_cache_guard_in_agent_mode(tmp_path: Path) -> None:
+def test_no_static_cache_and_default_system_prompt_hq(tmp_path: Path) -> None:
     from cli_anything.manga_translator.core.agent_translator import start_agent_session
+    from cli_anything.manga_translator.core.gemlatch_translator import (
+        _build_task_prompt,
+        resolve_default_prompt_file,
+    )
 
-    ch_dir = tmp_path / "cache_guard_book"
+    # Default prompt resolves to dict/system_prompt_hq.yaml
+    default_p = resolve_default_prompt_file(None)
+    assert default_p is not None and default_p.endswith("system_prompt_hq.yaml")
+    rendered = _build_task_prompt(
+        {"tsv": "#P0\n0\tテスト"},
+        target_lang="CHS",
+        prompt_instructions="TARGET: {{{target_lang}}}",
+        glossary={},
+        batch_index=1,
+        total_batches=1,
+        is_retry=False,
+    )
+    assert "TARGET: CHS" in rendered
+    assert "{{{target_lang}}}" not in rendered
+
+    # Static cache is completely disabled: both short and long repeated lines stay in source_tsv
+    ch_dir = tmp_path / "no_cache_book"
     p0 = _write_dummy_image(ch_dir / "1.png")
     p1 = _write_dummy_image(ch_dir / "2.png")
     long_line = "これは十二文字以上のとても長い固定台詞テストです"
@@ -2456,11 +2476,10 @@ def test_short_phrase_static_cache_guard_in_agent_mode(tmp_path: Path) -> None:
             {"text": long_line, "translation": "", "lines": [[[0, 20], [10, 20], [10, 30], [0, 30]]]},
         ],
     )
-    proj = create_project([str(ch_dir)], name="cache_guard_book")
+    proj = create_project([str(ch_dir)], name="no_cache_book")
     receipt = start_agent_session(proj, concurrent=False, prompt_file="", context_size=2)
     assert receipt["ok"] is True
-    # Short phrase "残念" MUST remain in source_tsv for contextual translation; long_line hits cache
     assert "残念" in receipt["source_tsv"]
-    assert long_line not in receipt["source_tsv"]
-    assert receipt["cache_hits_in_batch"] == 1
+    assert long_line in receipt["source_tsv"]
+    assert receipt["cache_hits_in_batch"] == 0
     assert "[Page 0]" in receipt["previous_context"]

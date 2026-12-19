@@ -261,13 +261,8 @@ def _build_batch_descriptor(
             src = str(row["text"])
             if missing_pair_set is not None and (pidx, rid) not in missing_pair_set:
                 continue
-            key = src.strip()
-            if missing_pair_set is None and len(key) >= MIN_CACHE_TEXT_LEN and key in cache:
-                cached_patch.setdefault(pidx, {})[rid] = {"translation": cache[key]}
-                cache_hits += 1
-            else:
-                uncached.append((rid, src))
-                lc_map[rid] = max(1, int(row.get("lines") or 1))
+            uncached.append((rid, src))
+            lc_map[rid] = max(1, int(row.get("lines") or 1))
         if uncached:
             page_rows[pidx] = uncached
             page_line_counts[pidx] = lc_map
