@@ -242,6 +242,7 @@ packaging/maintenance_config.json
 .mcp-trash/
 local_plugins/.font_cache/
 config/local_user_enhancements.json
+config/cli_config.json
 *.bak_*
 *.zip
 *.lnk

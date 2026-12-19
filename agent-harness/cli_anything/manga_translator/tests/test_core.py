@@ -1642,5 +1642,186 @@ def test_cli_glossary_commands_and_pipeline_help(tmp_path: Path) -> None:
 
     r_help = runner.invoke(cli_mod.cli, ["pipeline", "run", "--help"])
     assert r_help.exit_code == 0
-    for opt in ("--glossary", "--extract-glossary", "--save-glossary", "--save-glossary-name"):
+    for opt in ("--glossary", "--extract-glossary", "--save-glossary", "--save-glossary-name", "--self-translate"):
         assert opt in r_help.output
+
+
+def test_cli_config_dual_defaults_and_exclusivity(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.cli_config import (
+        load_cli_config,
+        save_cli_config,
+        validate_cli_mode_exclusivity,
+    )
+
+    repo_root = tmp_path / "repo"
+    cfg_dir = repo_root / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "cli_config.example.json").write_text(
+        json.dumps({"via": "agent", "self_translate": True, "batch_pages": 5}),
+        encoding="utf-8",
+    )
+
+    # Without user cli_config.json -> GitHub example defaults to via=agent
+    cfg_github = load_cli_config(repo_root)
+    assert cfg_github["via"] == "agent"
+    assert cfg_github["self_translate"] is True
+
+    # With local cli_config.json -> user defaults override example
+    save_cli_config({"via": "gemlatch", "self_translate": False, "batch_pages": 7}, repo_root)
+    cfg_local = load_cli_config(repo_root)
+    assert cfg_local["via"] == "gemlatch"
+    assert cfg_local["self_translate"] is False
+    assert cfg_local["batch_pages"] == 7
+
+    # Mutual exclusion checks
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        validate_cli_mode_exclusivity(
+            via="gemlatch", self_translate=True, via_from_cli=True, self_translate_from_cli=True
+        )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        validate_cli_mode_exclusivity(
+            via="agent",
+            self_translate=True,
+            via_from_cli=True,
+            self_translate_from_cli=False,
+            explicit_gemlatch_opts=["mention"],
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        validate_cli_mode_exclusivity(
+            via="agent", self_translate=False, via_from_cli=True, self_translate_from_cli=True
+        )
+    # Single CLI flag cleanly overrides config file
+    assert validate_cli_mode_exclusivity(
+        via="gemlatch", self_translate=True, via_from_cli=False, self_translate_from_cli=True
+    ) == ("agent", True)
+
+
+def test_cli_pipeline_run_mutual_exclusion_enforcement(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_excl"
+    _write_dummy_image(ch_dir / "1.png")
+    runner = CliRunner()
+
+    r1 = runner.invoke(cli_mod.cli, ["pipeline", "run", str(ch_dir), "--via", "gemlatch", "--self-translate"])
+    assert r1.exit_code != 0
+    assert "mutually exclusive" in r1.output
+
+    r2 = runner.invoke(cli_mod.cli, ["pipeline", "run", str(ch_dir), "--self-translate", "--mention", "Gemlatch"])
+    assert r2.exit_code != 0
+    assert "mutually exclusive" in r2.output
+
+    r3 = runner.invoke(cli_mod.cli, ["pipeline", "run", str(ch_dir), "--via", "agent", "--no-self-translate"])
+    assert r3.exit_code != 0
+
+
+def test_agent_self_translate_batch_missing_glossary_and_render(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.agent_translator import (
+        abort_agent_session,
+        get_agent_session_path,
+        get_current_agent_batch,
+        start_agent_session,
+        submit_agent_batch,
+    )
+
+    repo_root = tmp_path / "repo"
+    (repo_root / "dict").mkdir(parents=True)
+    ch_dir = tmp_path / "ch_agent"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    p2 = _write_dummy_image(ch_dir / "3.png")
+    _write_page_json(p0, [{"text": "花海咲季です", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "おはよう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p2, [{"text": "花海咲季さん来て", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    rendered_specs: list[str] = []
+    inpainted_specs: list[str] = []
+
+    def fake_inpaint(_proj: Any, *, pages_spec: Optional[str] = None, **_kw: Any) -> dict[str, Any]:
+        inpainted_specs.append(str(pages_spec))
+        return {"ok": True, "processed": 1, "items": []}
+
+    def fake_render(_proj: Any, *, pages_spec: Optional[str] = None, **_kw: Any) -> dict[str, Any]:
+        rendered_specs.append(str(pages_spec))
+        return {"ok": True, "processed": 1, "items": [{"output_path": str(ch_dir / "Chinese" / f"{pages_spec}.png")}]}
+
+    with (
+        patch.object(export_mod, "run_inpaint", side_effect=fake_inpaint),
+        patch.object(export_mod, "render", side_effect=fake_render),
+        patch.object(gl_mod, "check_gemlatch_health", side_effect=AssertionError("GemLatch must NOT be called")),
+    ):
+        # 1. Start session with batch_pages=2 (3 pages -> 2 batches)
+        r1 = start_agent_session(
+            proj,
+            batch_pages=2,
+            inpaint=True,
+            no_render=False,
+            extract_glossary=True,
+            save_glossary=False,
+            semantic_linebreak=False,
+            repo_root=repo_root,
+        )
+        assert r1["status"] == "awaiting_agent_translation"
+        assert r1["batch_index"] == 1 and r1["total_batches"] == 2
+        assert r1["pages"] == [0, 1]
+        assert Path(r1["source_tsv_file"]).is_file()
+
+        # Resume check
+        resumed = get_current_agent_batch(proj)
+        assert resumed["batch_index"] == 1
+
+        # 2. Submit partial batch 1 (missing page 1) -> returns missing_entries retry TSV
+        r_miss = submit_agent_batch(
+            proj,
+            "#P0\n0\t我是花海咲季\n<<<NEW_TERMS_START>>>\nPerson\t花海咲季\t花海咲季\n<<<NEW_TERMS_END>>>",
+            repo_root=repo_root,
+        )
+        assert r_miss["status"] == "missing_entries"
+        assert r_miss["missing"]["missing_count"] == 1
+        assert rendered_specs == []
+
+        # 3. Submit missing line -> batch 1 immediately renders, advances to batch 2 with matched term!
+        r2 = submit_agent_batch(proj, "#P1\n0\t早上好", repo_root=repo_root)
+        assert r2["status"] == "awaiting_agent_translation"
+        assert r2["batch_index"] == 2
+        assert r2["matched_glossary"] == {"花海咲季": "花海咲季"}
+        assert inpainted_specs == ["0,1"]
+        assert rendered_specs == ["0,1"]
+
+        # 4. Submit batch 2 -> completed, ephemeral glossary discarded (save_glossary=False)
+        r_done = submit_agent_batch(proj, "#P2\n0\t花海咲季请过来", repo_root=repo_root)
+        assert r_done["status"] == "completed"
+        assert r_done["extracted_terms_count"] == 1
+        assert r_done["saved_glossary_path"] == ""
+        assert not (repo_root / "dict" / "glossaries").exists()
+        assert not get_agent_session_path(proj).exists()
+        assert rendered_specs == ["0,1", "2"]
+
+    # Abort cleanup check
+    _write_page_json(p0, [{"text": "テスト", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    start_agent_session(proj, batch_pages=1, extract_glossary=False, repo_root=repo_root)
+    assert get_agent_session_path(proj).is_file()
+    ab = abort_agent_session(proj, repo_root=repo_root)
+    assert ab["status"] == "aborted"
+    assert not get_agent_session_path(proj).exists()
+
+
+def test_cli_config_commands(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    (repo_root / "config").mkdir(parents=True)
+    (repo_root / "config" / "cli_config.example.json").write_text(
+        json.dumps({"via": "agent", "self_translate": True, "batch_pages": 5}),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    with patch("cli_anything.manga_translator.core.cli_config.find_repo_root", return_value=repo_root):
+        r_show = runner.invoke(cli_mod.cli, ["--json", "config", "cli-show"])
+        assert r_show.exit_code == 0
+        assert json.loads(r_show.output)["config"]["via"] == "agent"
+
+        r_set = runner.invoke(cli_mod.cli, ["--json", "config", "cli-set", "via", "gemlatch"])
+        assert r_set.exit_code == 0
+        r_show2 = runner.invoke(cli_mod.cli, ["--json", "config", "cli-show"])
+        assert r_show2.exit_code == 0
+        cfg2 = json.loads(r_show2.output)["config"]
+        assert cfg2["via"] == "gemlatch"
+        assert cfg2["self_translate"] is False

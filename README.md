@@ -11,10 +11,12 @@
 ### 1. Agent 原生 CLI 与三阶段页级并发流水线（`agent-harness/`）
 - **GPU 车道 ⇄ 翻译车道并行**：常驻单进程 GPU Worker 整本只加载一次检测/OCR/LaMa 模型，严格单线程独占显存防 OOM；提取完第一批立刻送翻，在等待翻译的空档继续提取后续页，**每翻完一页优先渲染成图到 `<漫画目录>/Chinese/`**。
 - **超低 Token Compact TSV 协议**：软件本地负责 GPU 检测、OCR、掩膜提取、修图与渲染，仅将极简 TSV 文本外包给翻译模型（支持跨页 `#D` 去重、增量译文缓存复用、自动跳过纯标点）。
-- **多通道外包翻译**：
-  - `--via gemlatch`（默认）：通过 [GemLatch](https://github.com/DicSeek/gemlatch) 将翻译外包给 Gemini Web，主 Agent 等待期消耗极低 Token；
+- **多通道翻译（含独立全局 CLI 配置文件 `config/cli_config.json`）**：
+  - `--via agent` / `--self-translate`（GitHub 模板 `config/cli_config.example.json` 默认开启）：**无需 GemLatch**，由调用它的 AI Agent 按 `--batch-pages 5` 分批直接翻译并通过 `translate agent-submit` 边翻边渲染出图；
+  - `--via gemlatch`（与 `--self-translate` 严格互斥）：通过 [GemLatch](https://github.com/DicSeek/gemlatch) 外包给 Gemini Web，主 Agent 极低 Token 消耗；
   - `--via cmd`：对接任意外部脚本 / DeepSeek / OpenAI 兼容 API / 本地 Ollama / Sakura 模型；
-  - `--via builtin`：直接调用 `config/config.json` 内置翻译器。
+  - `--via builtin`：直接调用 `config/config.json` 内置翻译器；
+  - 可用 `cli-anything-manga-translator config cli-show` / `config cli-set via gemlatch|agent` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
 - **自定义多页分批 + 遇风控自动降级逐页**：
   - 默认每批合并 **5 页**发送（`--batch-pages 5`，可自定义）；
   - 若某批触发审核/风控、漏行或非致命失败，先保底保存并渲染已成功的页，其余页**自动降级为一页一页单独发送**；
@@ -60,23 +62,20 @@ pip install -r requirements.txt
 pip install -e ./agent-harness
 ```
 
-### 2. 一键并发翻译漫画
+### 2. 一键翻译漫画（Agent 自翻译 / GemLatch 外包二选一，严格互斥）
 
 ```powershell
-# 默认：并发流水线、每批 5 页、遇风控降级逐页、单页重试 3 次、
-# 自动删旧会话/关旧标签页、译后清洗、语义 [BR] 断行、输出到 <漫画目录>/Chinese/
+# 方式 A：Agent 自翻译模式（无需 GemLatch，GitHub 克隆后默认启用；与 --via gemlatch 互斥）
+cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --self-translate --batch-pages 5 --inpaint --preset chinese_png
+# Agent 翻译完当前批 TSV 后提交，自动清洗写回 + 立刻修图渲染本批 + 领取下一批：
+cli-anything-manga-translator --json --project "D:\manga\你的漫画目录\manga_translator_work\cli_project.json" translate agent-submit "<translated_batch.tsv>"
+
+# 方式 B：GemLatch 并发外包模式（每批 5 页、遇风控降级逐页、单页重试 3 次、自动删旧会话/关旧标签页）
 cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
 
-# 开启自动提取术语（默认翻译完销毁）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --extract-glossary --inpaint --preset chinese_png
-
-# 加载已有术语表并在结束后保存新提取的术语到 dict/glossaries/系列A.yaml
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --glossary "系列A" --extract-glossary --save-glossary --save-glossary-name "系列A"
-
-# 管理独立术语表
-cli-anything-manga-translator glossary list
-cli-anything-manga-translator glossary show "系列A"
-cli-anything-manga-translator glossary delete "系列A"
+# 查看或修改本机 CLI 默认配置（config/cli_config.json）
+cli-anything-manga-translator config cli-show
+cli-anything-manga-translator config cli-set via gemlatch   # 或 agent
 ```
 
 ### 3. 接入 AI Agent（Antigravity / WorkBuddy / Claude Code）

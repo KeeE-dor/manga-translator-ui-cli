@@ -42,6 +42,27 @@ Notes:
 - For `--via cmd`, pass `--translate-cmd "<command>"` (receives Compact TSV on stdin, outputs translated TSV on stdout).
 - Do not dump large TSV manifests directly into agent stdout when writing to disk: use `text export -o manifest.tsv --json` to get only a short summary receipt (`ok`, `output_file`, `pages`, `total_candidates`, `dedup_count`, `dedup_saved_regions`, `punct_skipped`).
 
+## Agent Self-Translation Mode (Optional, No GemLatch Required — Mutually Exclusive with GemLatch)
+
+When GemLatch is unavailable or the user explicitly asks the Agent itself to translate directly:
+
+```bash
+# 1. Start stateful batch session (extracts missing pages, emits batch 1 TSV & optional resized page images)
+cli-anything-manga-translator --json pipeline run "<dir>" --self-translate --batch-pages 5 --inpaint --preset chinese_png
+# (Equivalent to: --via agent; strictly mutually exclusive with --via gemlatch and GemLatch-only flags)
+
+# 2. Translate source_tsv_file, then submit -> auto-cleans, applies, inpaints & renders this batch, returns next batch
+cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-submit "<translated_batch.tsv>"
+
+# Resume or abort an active session
+cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-next
+cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-abort
+```
+
+Global CLI preferences live in `config/cli_config.json` (falling back to `config/cli_config.example.json`):
+- `cli-anything-manga-translator --json config cli-show`
+- `cli-anything-manga-translator --json config cli-set via agent` (or `gemlatch`)
+
 ## Resumable Step-by-Step Workflow (Recommended for Long Books 30+ Pages)
 
 ```bash
@@ -96,15 +117,15 @@ cli-anything-manga-translator --json translate check-gemlatch --port 3006
 | Group | Key Commands | Purpose |
 | --- | --- | --- |
 | `project` | `new`, `open`, `save`, `info`, `status`, `profiles` | Manage project files (natural sort, auto-skips `Chinese/` & `manga_translator_work/`) |
-| `config` | `show`, `set <dot.key> <val>`, `unset <dot.key>` | Edit project `config_overrides` (supports `--dry-run`) |
+| `config` | `show`, `set <dot.key> <val>`, `unset <dot.key>`, `cli-show`, `cli-set <k> <v>`, `cli-reset` | Edit project `config_overrides` or global `config/cli_config.json` defaults |
 | `extract` | `run [INPUTS...]` | Run real detection, OCR, and mask extraction |
 | `text` | `export [-o FILE] [--all] [--no-dedup] [--no-skip-punct]`, `apply <FILE\|-> [--keep-original-txt]` | Low-token Compact TSV export/apply with `#D` dedup, punctuation passthrough, and auto post-cleanup |
 | `glossary` | `list`, `show <name>`, `delete <name>` | Manage standalone glossary YAML files under `dict/glossaries/` |
-| `translate` | `check-gemlatch [--port]`, `gemlatch [--pages] [--batch-pages 5] [--max-retries 3] [--prompt-file] [--glossary] [--extract-glossary/--no-extract-glossary] [--save-glossary/--no-save-glossary] [--save-glossary-name] [--prompt-refresh-every 30] [--semantic-linebreak/--no-semantic-linebreak] [--multimodal/--no-multimodal] [--delete-old-chat/--no-delete-old-chat] [--no-apply]` | Zero-popup GemLatch translation with multi-page batching, single-page fallback, decoupled ephemeral/saved glossary, periodic prompt refresh, semantic `[BR]`, optional multimodal images, and auto old-chat cleanup |
+| `translate` | `check-gemlatch [--port]`, `gemlatch [...]`, `agent-submit <FILE\|-> [--skip-missing]`, `agent-next`, `agent-abort` | GemLatch outsourcing OR stateful Agent self-translation (mutually exclusive) |
 | `region` | `list <page>`, `set <page> <id> [options]`, `delete <page> <id>` | Inspect, edit, or delete individual regions (undoable via `session undo`) |
 | `style` | `list-presets`, `apply-preset <page> <name> (--regions ... \| --all)` | Apply `app.saved_style_presets` keeping hex/RGB color pairs in sync |
 | `render` | `presets`, `inpaint [INPUTS...]`, `run [INPUTS...] [--preset] [--output-dir]` | Mask-reuse inpainting and final offscreen rendering |
-| `pipeline` | `run [INPUTS...] --via gemlatch\|cmd\|builtin [--concurrent/--no-concurrent] [--batch-pages 5] [--max-retries 3] [--glossary] [--extract-glossary/--no-extract-glossary] [--save-glossary/--no-save-glossary] [--save-glossary-name] [--prompt-refresh-every 30] [--semantic-linebreak/--no-semantic-linebreak] [--multimodal/--no-multimodal] [--delete-old-chat/--no-delete-old-chat] [--translate-cmd] [--inpaint] [--no-render]` | Single-command end-to-end automation (concurrent Extract/Translate/Render with 5-page batches + single-page fallback + decoupled glossary by default) |
+| `pipeline` | `run [INPUTS...] --via gemlatch\|agent\|cmd\|builtin [--self-translate/--no-self-translate] [--concurrent/--no-concurrent] [--batch-pages 5] [--max-retries 3] [--glossary] [--extract-glossary/--no-extract-glossary] [--save-glossary/--no-save-glossary] [--save-glossary-name] [--prompt-refresh-every 30] [--semantic-linebreak/--no-semantic-linebreak] [--multimodal/--no-multimodal] [--delete-old-chat/--no-delete-old-chat] [--translate-cmd] [--inpaint] [--no-render]` | Single-command end-to-end automation (supports GemLatch outsourcing or mutually exclusive Agent self-translation) |
 | `session` | `status`, `undo`, `redo`, `history` | Undo/redo project state and page JSON edits (including deleted regions) |
 | `repl` | `repl` (or no arguments) | Interactive terminal shell |
 

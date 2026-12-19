@@ -1272,8 +1272,34 @@ def run_pipeline(
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
-    if mode not in {"gemlatch", "cmd", "builtin"}:
-        raise ValueError(f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, cmd, or builtin.")
+    if mode not in {"gemlatch", "agent", "cmd", "builtin"}:
+        raise ValueError(
+            f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, agent, cmd, or builtin."
+        )
+
+    if mode == "agent":
+        from cli_anything.manga_translator.core.agent_translator import start_agent_session
+
+        return start_agent_session(
+            project,
+            target_lang=target_lang,
+            prompt_file=prompt_file,
+            batch_pages=batch_pages,
+            preset=preset,
+            output_dir=output_dir,
+            inpaint=inpaint,
+            no_render=no_render,
+            pages_spec=pages_spec,
+            timeout_sec=timeout_sec,
+            overwrite=overwrite,
+            semantic_linebreak=semantic_linebreak,
+            multimodal=multimodal,
+            multimodal_max_size=multimodal_max_size,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
+        )
 
     if mode == "gemlatch" and concurrent:
         return run_concurrent_pipeline(

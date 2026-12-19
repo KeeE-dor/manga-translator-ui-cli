@@ -10,8 +10,22 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import click
+from click.core import ParameterSource
 
 from cli_anything.manga_translator import __version__
+from cli_anything.manga_translator.core.agent_translator import (
+    abort_agent_session,
+    get_current_agent_batch,
+    submit_agent_batch,
+)
+from cli_anything.manga_translator.core.cli_config import (
+    DEFAULT_CLI_CONFIG,
+    GEMLATCH_ONLY_OPTIONS,
+    get_cli_config_paths,
+    load_cli_config,
+    save_cli_config,
+    validate_cli_mode_exclusivity,
+)
 from cli_anything.manga_translator.core.export import (
     EXPORT_PRESETS,
     render as render_pages,
@@ -414,6 +428,78 @@ def config_unset(state: _CliState, key: str) -> None:
     _emit(state, {"ok": True, "key": key, "removed": removed}, f"Unset {key} (removed={removed})")
 
 
+@config.command("cli-show")
+@_PASS_STATE
+@_handle_errors
+def config_cli_show(state: _CliState) -> None:
+    """Show effective global CLI preferences (config/cli_config.json)."""
+    user_path, example_path = get_cli_config_paths()
+    cfg = load_cli_config()
+    payload = {
+        "ok": True,
+        "user_config_path": str(user_path),
+        "user_config_exists": user_path.is_file(),
+        "example_config_path": str(example_path),
+        "config": cfg,
+    }
+    _emit(
+        state,
+        payload,
+        f"CLI config (via={cfg.get('via')}, self_translate={cfg.get('self_translate')}, batch_pages={cfg.get('batch_pages')}) from {user_path if user_path.is_file() else example_path}",
+    )
+
+
+@config.command("cli-set")
+@click.argument("key")
+@click.argument("value")
+@_PASS_STATE
+@_handle_errors
+def config_cli_set(state: _CliState, key: str, value: str) -> None:
+    """Set one preference in global ``config/cli_config.json``."""
+    cfg = load_cli_config()
+    parsed = _parse_cli_value(value)
+    if key == "via":
+        norm_via = str(parsed or "").strip().lower()
+        if norm_via not in {"gemlatch", "agent", "cmd", "builtin"}:
+            raise click.UsageError(f"Invalid via '{norm_via}'. Expected gemlatch, agent, cmd, or builtin.")
+        cfg["via"] = norm_via
+        cfg["self_translate"] = norm_via == "agent"
+    elif key == "self_translate":
+        flag = bool(parsed)
+        cfg["self_translate"] = flag
+        if flag:
+            cfg["via"] = "agent"
+        elif cfg.get("via") == "agent":
+            cfg["via"] = "gemlatch"
+    else:
+        cfg[key] = parsed
+    saved = save_cli_config(cfg) if not state.dry_run else get_cli_config_paths()[0]
+    _emit(
+        state,
+        {"ok": True, "key": key, "value": cfg.get(key), "config_path": str(saved), "dry_run": state.dry_run},
+        f"Updated CLI config {key}={cfg.get(key)!r} ({saved})",
+    )
+
+
+@config.command("cli-reset")
+@_PASS_STATE
+@_handle_errors
+def config_cli_reset(state: _CliState) -> None:
+    """Reset ``config/cli_config.json`` back to ``cli_config.example.json`` defaults."""
+    user_path, example_path = get_cli_config_paths()
+    base = dict(DEFAULT_CLI_CONFIG)
+    if example_path.is_file():
+        try:
+            loaded = json.loads(example_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                base.update(loaded)
+        except Exception:
+            pass
+    if not state.dry_run:
+        save_cli_config(base)
+    _emit(state, {"ok": True, "config_path": str(user_path), "config": base}, f"Reset CLI config at {user_path}")
+
+
 # ---------------------------------------------------------------------------
 # extract group
 # ---------------------------------------------------------------------------
@@ -695,6 +781,59 @@ def translate_gemlatch_cmd(
         f"GemLatch translated {trans_res['translated_dedup']} dedup + {trans_res['translated_regions']} regions "
         f"in {trans_res['batches']} batches (missing={trans_res['missing']['missing_count']}).",
     )
+
+
+@translate.command("agent-submit")
+@click.argument("translated_source")
+@click.option("--skip-missing", is_flag=True, help="Proceed even if some regions are missing in this batch.")
+@_PASS_STATE
+@_handle_errors
+def translate_agent_submit_cmd(
+    state: _CliState,
+    translated_source: str,
+    skip_missing: bool,
+) -> None:
+    """Submit Agent-translated Compact TSV for the active batch, render completed pages, and advance."""
+    proj = _require_project(state)
+    if translated_source == "-":
+        raw_text = sys.stdin.read()
+    else:
+        src_path = Path(translated_source).expanduser()
+        if src_path.is_file():
+            raw_text = src_path.read_text(encoding="utf-8")
+        else:
+            raise FileNotFoundError(f"Translated TSV file not found: {src_path}")
+    res = submit_agent_batch(proj, raw_text, skip_missing=skip_missing)
+    _emit(
+        state,
+        res,
+        f"Agent batch status={res.get('status')} batch={res.get('batch_index', '-')}/{res.get('total_batches', '-')}",
+    )
+
+
+@translate.command("agent-next")
+@_PASS_STATE
+@_handle_errors
+def translate_agent_next_cmd(state: _CliState) -> None:
+    """Show or resume the active batch in an Agent self-translation session."""
+    proj = _require_project(state)
+    res = get_current_agent_batch(proj)
+    _emit(
+        state,
+        res,
+        f"Agent batch status={res.get('status')} batch={res.get('batch_index', '-')}/{res.get('total_batches', '-')} tsv={res.get('source_tsv_file', '')}",
+    )
+
+
+@translate.command("agent-abort")
+@click.option("--save-glossary/--no-save-glossary", default=None, help="Override whether to persist session glossary on abort.")
+@_PASS_STATE
+@_handle_errors
+def translate_agent_abort_cmd(state: _CliState, save_glossary: Optional[bool]) -> None:
+    """Abort the active Agent self-translation session and clean up temporary files."""
+    proj = _require_project(state)
+    res = abort_agent_session(proj, save_glossary_override=save_glossary)
+    _emit(state, res, f"Agent session aborted (saved_glossary={res.get('saved_glossary_path') or 'none'})")
 
 
 # ---------------------------------------------------------------------------
@@ -988,7 +1127,8 @@ def pipeline() -> None:
 
 @pipeline.command("run")
 @click.argument("inputs", nargs=-1, required=False)
-@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "cmd", "builtin"]), default="gemlatch", show_default=True)
+@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "agent", "cmd", "builtin"]), default="gemlatch", show_default=True)
+@click.option("--self-translate/--no-self-translate", default=False, show_default=True, help="Translate directly by the calling AI Agent without GemLatch (mutually exclusive with --via gemlatch).")
 @click.option("--target-lang", default="CHS", show_default=True)
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False), default=None)
 @click.option("--translate-cmd", default=None, help="External command for --via cmd (reads TSV from stdin, outputs translated TSV to stdout).")
@@ -1026,6 +1166,7 @@ def pipeline_run(
     state: _CliState,
     inputs: tuple[str, ...],
     via: str,
+    self_translate: bool,
     target_lang: str,
     prompt_file: Optional[str],
     translate_cmd: Optional[str],
@@ -1059,11 +1200,73 @@ def pipeline_run(
     overwrite: bool,
 ) -> None:
     """Execute the full automated manga translation workflow."""
+    ctx = click.get_current_context()
+    cli_cfg = load_cli_config()
+
+    def _from_cli(param_name: str) -> bool:
+        return ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
+
+    def _pick(param_name: str, current_val: Any, cfg_key: Optional[str] = None) -> Any:
+        if _from_cli(param_name):
+            return current_val
+        key = cfg_key or param_name
+        if key in cli_cfg and cli_cfg[key] is not None:
+            return cli_cfg[key]
+        return current_val
+
+    via_from_cli = _from_cli("via")
+    self_from_cli = _from_cli("self_translate")
+    raw_via = via if via_from_cli else str(cli_cfg.get("via", via))
+    raw_self = self_translate if self_from_cli else bool(cli_cfg.get("self_translate", self_translate))
+
+    explicit_gl_opts = [
+        name for name in GEMLATCH_ONLY_OPTIONS if _from_cli(name)
+    ]
+    try:
+        effective_via, _effective_self = validate_cli_mode_exclusivity(
+            via=raw_via,
+            self_translate=raw_self,
+            via_from_cli=via_from_cli,
+            self_translate_from_cli=self_from_cli,
+            explicit_gemlatch_opts=explicit_gl_opts,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
+
+    target_lang = _pick("target_lang", target_lang)
+    prompt_file = _pick("prompt_file", prompt_file)
+    batch_regions = int(_pick("batch_regions", batch_regions))
+    preset = str(_pick("preset", preset))
+    inpaint = bool(_pick("inpaint", inpaint))
+    render_enabled = bool(_pick("render_enabled", render_enabled, "render"))
+    concurrent = bool(_pick("concurrent", concurrent))
+    port = int(_pick("port", port))
+    cdp_port = int(_pick("cdp_port", cdp_port))
+    mention = str(_pick("mention", mention))
+    web_model = _pick("web_model", web_model)
+    ui_mode = _pick("ui_mode", ui_mode)
+    gemlatch_bin = _pick("gemlatch_bin", gemlatch_bin)
+    max_retries = int(_pick("max_retries", max_retries))
+    batch_pages = int(_pick("batch_pages", batch_pages))
+    skip_on_refusal = bool(_pick("skip_on_refusal", skip_on_refusal))
+    prompt_refresh_every = int(_pick("prompt_refresh_every", prompt_refresh_every))
+    semantic_linebreak = _pick("semantic_linebreak", semantic_linebreak)
+    multimodal = bool(_pick("multimodal", multimodal))
+    multimodal_max_size = int(_pick("multimodal_max_size", multimodal_max_size))
+    delete_old_chat = bool(_pick("delete_old_chat", delete_old_chat))
+    glossary_file = _pick("glossary_file", glossary_file, "glossary")
+    extract_glossary = _pick("extract_glossary", extract_glossary)
+    save_glossary = bool(_pick("save_glossary", save_glossary))
+    save_glossary_name = _pick("save_glossary_name", save_glossary_name)
+    timeout_sec = int(_pick("timeout_sec", timeout_sec))
+    gemlatch_timeout_sec = int(_pick("gemlatch_timeout_sec", gemlatch_timeout_sec))
+    overwrite = bool(_pick("overwrite", overwrite))
+
     proj = _require_or_auto_project(state, inputs)
-    state.session.snapshot(f"pipeline_run:{via}")
+    state.session.snapshot(f"pipeline_run:{effective_via}")
     res = run_pipeline(
         proj,
-        via=via,
+        via=effective_via,
         target_lang=target_lang,
         prompt_file=prompt_file,
         translate_cmd=translate_cmd,
@@ -1096,7 +1299,9 @@ def pipeline_run(
         gemlatch_timeout_sec=gemlatch_timeout_sec,
         overwrite=overwrite,
     )
-    _emit(state, res, f"Pipeline ({via}) ok={res['ok']} stages={list(res['stages'].keys())}")
+    stages_keys = list((res.get("stages") or {}).keys())
+    extra = f"status={res['status']}" if "status" in res else f"stages={stages_keys}"
+    _emit(state, res, f"Pipeline ({effective_via}) ok={res['ok']} {extra}")
 
 
 # ---------------------------------------------------------------------------
