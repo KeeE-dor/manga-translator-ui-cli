@@ -2487,3 +2487,178 @@ def test_no_static_cache_and_default_system_prompt_hq(tmp_path: Path) -> None:
     assert long_line in receipt["source_tsv"]
     assert receipt["cache_hits_in_batch"] == 0
     assert "[Page 0]" in receipt["previous_context"]
+
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for 6 audited bugs
+# ---------------------------------------------------------------------------
+
+
+def test_serial_translate_via_api_batch_pages_no_typeerror(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.api_translator import translate_via_api
+
+    ch_dir = tmp_path / "serial_api_book"
+    for i in range(3):
+        p = _write_dummy_image(ch_dir / f"{i + 1}.png")
+        _write_page_json(p, [{"text": f"台詞{i}", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], name="serial_api_book")
+    manifest = export_manifest(proj, dedup=False, skip_punct=True)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-serial-test")
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.core.api_translator._load_dotenv_best_effort",
+        lambda _root=None: None,
+    )
+    batches_seen: list[str] = []
+
+    def fake_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180, context_turns=None):
+        batches_seen.append(usr_p)
+        out_lines = ["<<<TRANSLATIONS_START>>>"]
+        for line in usr_p.splitlines():
+            if line.startswith("#P"):
+                out_lines.append(line)
+            elif "\t" in line:
+                rid = line.split("\t")[0]
+                out_lines.append(f"{rid}\t已翻{rid}")
+        out_lines.append("<<<TRANSLATIONS_END>>>")
+        return {"summary": "\n".join(out_lines), "provider": "openai", "model": "gpt-4o", "slot": 1}
+
+    res = translate_via_api(
+        proj,
+        manifest,
+        batch_pages=2,
+        prompt_file="",
+        api_provider="openai",
+        call_fn=fake_call,
+    )
+    assert res["ok"] is True
+    assert res["batches"] == 2
+    assert len(batches_seen) == 2
+    assert res["translated_regions"] == 3
+
+
+def test_concurrent_pipeline_via_api_single_page_retry_uses_api_prompts_and_context(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.export import run_concurrent_pipeline
+
+    ch_dir = tmp_path / "api_single_retry"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "前頁", "translation": "前页", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "太郎だよ", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], name="api_single_retry")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-retry-test")
+
+    class _FakeWorker:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def run_stage(self, stage, image_paths, **kwargs):
+            img = Path(image_paths[0])
+            if stage == "render":
+                out = img.parent / "Chinese" / f"{img.stem}.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"image_path": str(img), "output_path": str(out), "ok": True}]}
+            return {"ok": True, "items": [{"image_path": str(img), "inpainted_path": str(img), "ok": True}]}
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def fake_api_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180, context_turns=None):
+        seen_calls.append({"sys_p": sys_p, "usr_p": usr_p, "context_turns": context_turns})
+        if len(seen_calls) == 1:
+            return {"summary": "incomplete response without block", "provider": "openai", "model": "gpt-4o", "slot": 1}
+        return {
+            "summary": (
+                "<<<TRANSLATIONS_START>>>\n#P1\n0\t我是太郎\n<<<TRANSLATIONS_END>>>\n"
+                "<<<NEW_TERMS_START>>>\nPerson\t太郎\t太郎\n<<<NEW_TERMS_END>>>"
+            ),
+            "provider": "openai",
+            "model": "gpt-4o",
+            "slot": 1,
+        }
+
+    res = run_concurrent_pipeline(
+        proj,
+        via="api",
+        api_provider="openai",
+        batch_pages=1,
+        max_retries=2,
+        prompt_file="",
+        extract_glossary=True,
+        save_glossary=False,
+        worker_factory=_FakeWorker,
+        api_call_fn=fake_api_call,
+    )
+    assert res["ok"] is True
+    assert len(seen_calls) == 2
+    # Retry call must use clean API system prompt (no GemLatch report_task_done) and carry prev page context
+    retry_call = seen_calls[1]
+    assert retry_call["sys_p"] != ""
+    assert "report_task_done" not in retry_call["sys_p"]
+    assert "report_task_done" not in retry_call["usr_p"]
+    assert retry_call["context_turns"] and retry_call["context_turns"][0]["page_index"] == 0
+    assert res["extracted_terms_count"] == 1
+
+
+def test_agent_daemon_client_bypasses_system_proxy(monkeypatch) -> None:
+    from cli_anything.manga_translator.core.agent_daemon import AgentDaemonClient
+
+    built_handlers: list[Any] = []
+
+    class _DummyResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def read(self):
+            return b'{"ok":true}'
+
+    class _DummyOpener:
+        def open(self, req, timeout=None):
+            return _DummyResp()
+
+    def fake_build_opener(*handlers):
+        built_handlers.extend(handlers)
+        return _DummyOpener()
+
+    monkeypatch.setattr("urllib.request.build_opener", fake_build_opener)
+    client = AgentDaemonClient("127.0.0.1", 12345, "tok")
+    assert client.health() == {"ok": True}
+    assert any(getattr(h, "proxies", None) == {} for h in built_handlers)
+
+
+def test_agent_concurrent_resume_enqueues_skipped_translated_batch_for_render(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.agent_translator import start_agent_session
+
+    ch_dir = tmp_path / "agent_resume_render"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "済", "translation": "已翻", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "未翻", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], name="agent_resume_render")
+
+    enqueued_renders: list[list[int]] = []
+
+    class _FakeDaemonClient:
+        def wait_extract(self, pages, timeout_sec=300.0):
+            return {"ok": True, "extracted": list(pages), "failed": {}}
+        def enqueue_render(self, pages, **kwargs):
+            enqueued_renders.append(list(pages))
+            return {"ok": True, "queued": list(pages)}
+        def status(self):
+            return {"ok": True, "pid": 999, "extracted_pages": [0, 1], "pending_extract": 0, "pending_render": len(enqueued_renders)}
+
+    receipt = start_agent_session(
+        proj,
+        batch_pages=1,
+        concurrent=True,
+        inpaint=True,
+        no_render=False,
+        prompt_file="",
+        daemon_client=_FakeDaemonClient(),
+    )
+    assert receipt["ok"] is True
+    assert receipt["pages"] == [1]
+    assert enqueued_renders == [[0]]

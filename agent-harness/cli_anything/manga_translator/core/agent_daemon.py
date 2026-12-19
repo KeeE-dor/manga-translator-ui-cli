@@ -554,7 +554,8 @@ class AgentDaemonClient:
             headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         req_timeout = self.timeout if timeout is None else float(timeout)
-        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=req_timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
 
@@ -642,15 +643,20 @@ def stop_daemon(work_dir: Path, *, force: bool = False) -> bool:
         try:
             client.shutdown()
             stopped = True
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if connect_daemon(work_path) is None:
+                    break
+                time.sleep(0.1)
         except Exception:
             stopped = False
 
     pid = info.get("pid")
-    if force and isinstance(pid, int) and pid > 0 and pid != os.getpid():
+    if force and (not stopped or connect_daemon(work_path) is not None) and isinstance(pid, int) and pid > 0 and pid != os.getpid():
         try:
             if os.name == "nt":
                 subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/F"],
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
@@ -685,6 +691,12 @@ def start_daemon(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     state_path = get_agent_daemon_path(work_dir)
+    if state_path.is_file():
+        existing = connect_daemon(work_dir)
+        if existing is not None:
+            stop_daemon(work_dir, force=True)
+        else:
+            _remove_file_quiet(state_path)
     token = secrets.token_hex(16)
 
     effective_root = repo_root

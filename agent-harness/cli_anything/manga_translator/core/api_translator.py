@@ -884,7 +884,7 @@ def translate_via_api(
 
     batches = slice_manifest_batches(
         manifest,
-        max_regions=batch_regions,
+        max_regions_per_batch=batch_regions,
         include_line_counts=use_semantic_lb,
         max_pages=max(1, int(batch_pages)) if batch_pages else None,
     )

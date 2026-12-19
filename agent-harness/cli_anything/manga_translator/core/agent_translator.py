@@ -185,11 +185,31 @@ def _find_next_untranslated_batch(
                 )
 
         needs_translation: list[int] = []
+        skipped_translated: list[int] = []
         for pidx in batch_pages:
             if _page_has_untranslated_rows(project, pidx):
                 needs_translation.append(pidx)
-            elif pidx not in completed:
-                completed.append(pidx)
+            else:
+                if pidx not in completed:
+                    completed.append(pidx)
+                skipped_translated.append(pidx)
+
+        if skipped_translated and concurrent and client is not None and (state.get("inpaint") or not state.get("no_render")):
+            already_enqueued = state.setdefault("enqueued_render_pages", [])
+            to_render = [p for p in skipped_translated if p not in already_enqueued]
+            if to_render:
+                try:
+                    client.enqueue_render(
+                        to_render,
+                        inpaint=bool(state.get("inpaint", True)),
+                        no_render=bool(state.get("no_render", False)),
+                        preset=str(state.get("preset") or "chinese_png"),
+                        output_dir=state.get("output_dir"),
+                        overwrite=bool(state.get("overwrite", True)),
+                    )
+                    already_enqueued.extend(to_render)
+                except Exception:
+                    pass
 
         if needs_translation:
             return bidx, needs_translation
@@ -648,16 +668,20 @@ def start_agent_session(
 
     if found_idx is None:
         already = list(state.get("completed_pages") or [])
+        already_enqueued = state.setdefault("enqueued_render_pages", [])
+        remaining_to_render = [p for p in already if p not in already_enqueued]
         try:
-            if already and (inpaint or not no_render):
-                client.enqueue_render(
-                    already,
-                    inpaint=bool(inpaint),
-                    no_render=bool(no_render),
-                    preset=str(preset),
-                    output_dir=output_dir,
-                    overwrite=bool(overwrite),
-                )
+            if (remaining_to_render or already_enqueued) and (inpaint or not no_render):
+                if remaining_to_render:
+                    client.enqueue_render(
+                        remaining_to_render,
+                        inpaint=bool(inpaint),
+                        no_render=bool(no_render),
+                        preset=str(preset),
+                        output_dir=output_dir,
+                        overwrite=bool(overwrite),
+                    )
+                    already_enqueued.extend(remaining_to_render)
                 drain_res = client.drain_and_shutdown(timeout_sec=float(timeout_sec))
                 for p in drain_res.get("rendered_paths") or []:
                     if p not in state["rendered_paths"]:

@@ -298,9 +298,11 @@ def slice_manifest_batches(
     max_regions_per_batch: int = 150,
     *,
     include_line_counts: bool = False,
+    max_pages: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Split a manifest into bounded batches while trying to keep whole pages intact."""
     limit = max(1, int(max_regions_per_batch))
+    page_limit = max(1, int(max_pages)) if max_pages is not None else None
     entries = manifest_data.get("entries") or {}
     dedup_texts: dict[str, str] = dict(entries.get("dedup") or manifest_data.get("dedup_texts") or {})
     all_dedup_lines: dict[str, int] = dict(entries.get("dedup_lines") or {})
@@ -356,7 +358,8 @@ def slice_manifest_batches(
                 batches.append(_emit_batch({}, {pidx: chunk}))
             continue
 
-        if cur_count + len(rows) > limit and (cur_dedup or cur_pages):
+        page_cap_reached = page_limit is not None and len(cur_pages) >= page_limit
+        if (cur_count + len(rows) > limit or page_cap_reached) and (cur_dedup or cur_pages):
             batches.append(_emit_batch(cur_dedup, cur_pages))
             cur_dedup, cur_pages, cur_count = {}, {}, 0
         cur_pages[pidx] = rows
@@ -584,13 +587,18 @@ def _prepare_batch_attachments(
     return attachments
 
 
+def _local_no_proxy_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _list_cdp_pages(cdp_port: int, timeout_sec: float = 2.0) -> list[dict[str, Any]]:
     """Return all open page targets from Chrome CDP ``/json/list`` (best-effort)."""
     if not cdp_port or int(cdp_port) <= 0:
         return []
     url = f"http://127.0.0.1:{int(cdp_port)}/json/list"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+        opener = _local_no_proxy_opener()
+        with opener.open(url, timeout=timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         if isinstance(data, list):
             return [item for item in data if isinstance(item, dict) and item.get("type") == "page"]
@@ -642,7 +650,8 @@ def _close_stale_cdp_gemini_tabs(
             continue
         try:
             close_url = f"http://127.0.0.1:{int(cdp_port)}/json/close/{tab_id}"
-            with urllib.request.urlopen(close_url, timeout=timeout_sec):
+            opener = _local_no_proxy_opener()
+            with opener.open(close_url, timeout=timeout_sec):
                 pass
             closed += 1
             remaining_total -= 1

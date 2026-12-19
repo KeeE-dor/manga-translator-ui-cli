@@ -890,7 +890,7 @@ def run_concurrent_pipeline(
                             "pages": active_pages,
                             "attempt": 0,
                             "region_count": len(expected_page_regions),
-                            "continue_chat": bool(real_send_count > 1),
+                            "continue_chat": bool(continue_chat),
                             "include_guidelines": bool(include_guidelines),
                             "prompt_chars": len(task_text),
                             "attachments": len(attachments),
@@ -1022,19 +1022,48 @@ def run_concurrent_pipeline(
                                 for _rid, t in rows
                             ]
                             retry_glossary = session_glossary.match_for_texts(subset_texts)
-                            retry_task = _build_task_prompt(
-                                subset_batch,
-                                target_lang=target_lang,
-                                prompt_instructions=prompt_instructions,
-                                glossary=retry_glossary,
-                                batch_index=fpidx + 1,
-                                total_batches=total_pages,
-                                is_retry=True,
-                                include_guidelines=True,
-                                line_break_instructions=lb_instructions,
-                                multimodal=False,
-                                extract_glossary=use_extract_glossary,
-                            )
+                            retry_extra_kwargs: dict[str, Any] = {}
+                            if norm_via == "api":
+                                retry_sys_p, retry_usr_p = build_api_prompts(
+                                    subset_batch,
+                                    target_lang=target_lang,
+                                    prompt_instructions=prompt_instructions,
+                                    glossary=retry_glossary,
+                                    batch_index=fpidx + 1,
+                                    total_batches=total_pages,
+                                    is_retry=True,
+                                    line_break_instructions=lb_instructions,
+                                    multimodal=False,
+                                    extract_glossary=use_extract_glossary,
+                                )
+                                retry_task = retry_usr_p
+                                retry_extra_kwargs["_api_system_prompt"] = retry_sys_p
+                                retry_extra_kwargs["_api_user_prompt"] = retry_usr_p
+                                if fpidx > 0 and effective_ctx_size > 0:
+                                    retry_extra_kwargs["_api_context_turns"] = build_prev_context_turns(
+                                        project, fpidx, context_size=effective_ctx_size
+                                    )
+                            else:
+                                retry_task = _build_task_prompt(
+                                    subset_batch,
+                                    target_lang=target_lang,
+                                    prompt_instructions=prompt_instructions,
+                                    glossary=retry_glossary,
+                                    batch_index=fpidx + 1,
+                                    total_batches=total_pages,
+                                    is_retry=True,
+                                    include_guidelines=True,
+                                    line_break_instructions=lb_instructions,
+                                    multimodal=False,
+                                    extract_glossary=use_extract_glossary,
+                                )
+                                if fpidx > 0 and effective_ctx_size > 0:
+                                    retry_ctx_turns = build_prev_context_turns(
+                                        project, fpidx, context_size=effective_ctx_size
+                                    )
+                                    retry_ctx_block = format_prev_context_block(retry_ctx_turns)
+                                    if retry_ctx_block:
+                                        retry_task = f"{retry_ctx_block}\n\n{retry_task}"
                             real_send_count_ref[0] += 1
                             retry_kwargs = {
                                 "port": port,
@@ -1045,6 +1074,7 @@ def run_concurrent_pipeline(
                                 "web_model": web_model,
                                 "ui_mode": ui_mode,
                                 "attach_files": None,
+                                **retry_extra_kwargs,
                             }
                             if invoke_fn is _invoke_gemlatch and delete_old_chat and active_chat_url_ref[0]:
                                 retry_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
@@ -1087,6 +1117,8 @@ def run_concurrent_pipeline(
                                     break
                                 last_refusal = last_refusal or _is_moderation_refusal(str(exc)) or _is_moderation_refusal(exc.details)
                                 continue
+                            if use_extract_glossary:
+                                extracted_terms_count += session_glossary.merge_terms(parse_new_terms_block(retry_report))
                             retry_block = extract_translation_block(retry_report)
                             retry_refusal = (not retry_block) and _is_moderation_refusal(retry_report)
                             if retry_refusal:
