@@ -1,0 +1,1484 @@
+"""Pure synthetic unit tests for cli-anything-manga-translator (no GPU or network)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import types
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from click.testing import CliRunner
+
+from cli_anything.manga_translator import manga_translator_cli as cli_mod
+from cli_anything.manga_translator.core import export as export_mod
+from cli_anything.manga_translator.core import gemlatch_translator as gl_mod
+from cli_anything.manga_translator.core.manifest import (
+    apply_translations,
+    export_manifest,
+    is_punctuation_only,
+    parse_patch_text,
+)
+from cli_anything.manga_translator.core.project import (
+    create_project,
+    list_profiles,
+    open_project,
+    parse_pages_spec,
+    project_info,
+    refresh_project_pages,
+    save_project,
+)
+from cli_anything.manga_translator.core.session import Session, _locked_save_json
+from cli_anything.manga_translator.core.styles import (
+    apply_preset_to_page,
+    apply_style_to_region,
+    load_style_presets,
+)
+from cli_anything.manga_translator.utils.manga_backend import _RUNNER_SCRIPT
+
+
+def _write_dummy_image(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    return path
+
+
+def _write_page_json(
+    img_path: Path,
+    regions: list[dict[str, Any]],
+    *,
+    mask_raw: str = "BASE64_MASK_DATA",
+    paint_overlay: str = "PAINT_LAYER",
+    paste_overlays: list[dict[str, Any]] | None = None,
+    skip_font_scaling: bool = True,
+) -> Path:
+    json_path = img_path.parent / "manga_translator_work" / "json" / f"{img_path.stem}_translations.json"
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        str(img_path.resolve()): {
+            "regions": regions,
+            "mask_raw": mask_raw,
+            "mask_is_refined": True,
+            "paint_overlay": paint_overlay,
+            "stamp_overlay": "STAMP_LAYER",
+            "paste_overlays": paste_overlays if paste_overlays is not None else [{"id": "ov1"}],
+            "skip_font_scaling": skip_font_scaling,
+            "skip_text_replacements": True,
+        }
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return json_path
+
+
+def _make_two_page_workspace(tmp_path: Path) -> tuple[dict[str, Any], Path, Path, Path, Path]:
+    ch_dir = tmp_path / "ch01"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    j0 = _write_page_json(
+        p0,
+        [
+            {"text": "おはよう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "…！？", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "一行目\n二行目", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+        ],
+    )
+    j1 = _write_page_json(
+        p1,
+        [
+            {"text": "おはよう", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+            {"text": "行くぞ", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]},
+        ],
+    )
+    proj = create_project([str(ch_dir)], profile="default")
+    return proj, p0, p1, j0, j1
+
+
+# ---------------------------------------------------------------------------
+# project.py tests (7)
+# ---------------------------------------------------------------------------
+
+
+def test_project_create_save_open_roundtrip(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "vol1"
+    _write_dummy_image(ch_dir / "01.png")
+    proj_file = tmp_path / "proj.json"
+
+    proj = create_project([str(ch_dir)], name="Vol1", profile="default")
+    save_project(proj, proj_file)
+    reopened = open_project(proj_file)
+
+    assert reopened["schema_version"] == 1
+    assert reopened["name"] == "Vol1"
+    assert len(reopened["pages"]) == 1
+    info = project_info(reopened, proj_file)
+    assert info["page_count"] == 1
+    assert info["status_counts"] == {"pending": 1}
+
+
+def test_project_natural_sort_order(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "chapter"
+    for name in ("10.png", "2.png", "1.png", "20.png", "3.jpg"):
+        _write_dummy_image(ch_dir / name)
+
+    proj = create_project([str(ch_dir)])
+    names = [Path(p["image_path"]).name for p in proj["pages"]]
+    assert names == ["1.png", "2.png", "3.jpg", "10.png", "20.png"]
+
+
+def test_project_skips_chinese_and_work_subdirs(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "chapter"
+    _write_dummy_image(ch_dir / "01.png")
+    _write_dummy_image(ch_dir / "Chinese" / "01.png")
+    _write_dummy_image(ch_dir / "chinese" / "02.png")
+    _write_dummy_image(ch_dir / "manga_translator_work" / "inpainted" / "01_inpainted.png")
+    _write_dummy_image(ch_dir / ".git" / "hidden.png")
+
+    proj = create_project([str(ch_dir)])
+    assert [Path(p["image_path"]).name for p in proj["pages"]] == ["01.png"]
+
+
+def test_project_allows_chinese_as_direct_root(tmp_path: Path) -> None:
+    cn_dir = tmp_path / "chapter" / "Chinese"
+    _write_dummy_image(cn_dir / "01.png")
+    _write_dummy_image(cn_dir / "02.png")
+
+    proj = create_project([str(cn_dir)])
+    assert [Path(p["image_path"]).name for p in proj["pages"]] == ["01.png", "02.png"]
+
+
+def test_project_list_profiles_and_unknown_profile(tmp_path: Path) -> None:
+    profiles = list_profiles()
+    names = {p["name"] for p in profiles}
+    assert {"default", "hayai_fast", "baberu_jp", "hq_blur"}.issubset(names)
+
+    ch_dir = tmp_path / "ch"
+    _write_dummy_image(ch_dir / "1.png")
+    with pytest.raises(ValueError, match="Unknown profile"):
+        create_project([str(ch_dir)], profile="nonexistent_profile")
+
+
+def test_project_parse_pages_spec() -> None:
+    assert parse_pages_spec(None, 4) == [0, 1, 2, 3]
+    assert parse_pages_spec("", 4) == [0, 1, 2, 3]
+    assert parse_pages_spec("2,0,1-2", 5) == [0, 1, 2]
+    assert parse_pages_spec("3-1", 5) == [1, 2, 3]
+    with pytest.raises(ValueError, match="matched no valid pages"):
+        parse_pages_spec("9,10", 3)
+
+
+def test_project_refresh_statuses(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    proj = create_project([str(ch_dir)])
+    assert proj["pages"][0]["status"] == "pending"
+
+    _write_page_json(p0, [{"text": "A", "translation": ""}, {"text": "B", "translation": ""}])
+    refresh_project_pages(proj)
+    assert proj["pages"][0]["status"] == "extracted"
+
+    _write_page_json(p0, [{"text": "A", "translation": "甲"}, {"text": "B", "translation": ""}])
+    refresh_project_pages(proj)
+    assert proj["pages"][0]["status"] == "partial"
+
+    _write_page_json(p0, [{"text": "A", "translation": "甲"}, {"text": "B", "translation": "乙"}])
+    refresh_project_pages(proj)
+    assert proj["pages"][0]["status"] == "translated"
+
+    _write_dummy_image(ch_dir / "Chinese" / "1.png")
+    refresh_project_pages(proj)
+    assert proj["pages"][0]["status"] == "rendered"
+
+
+# ---------------------------------------------------------------------------
+# session.py tests (4)
+# ---------------------------------------------------------------------------
+
+
+def test_session_snapshot_undo_redo_project_state(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch"
+    _write_dummy_image(ch_dir / "1.png")
+    proj = create_project([str(ch_dir)])
+    sess = Session(proj, tmp_path / "proj.json")
+
+    sess.snapshot("set_profile")
+    sess.project["profile"] = "hayai_fast"
+    assert sess.history()["undo"][0]["label"] == "set_profile"
+
+    undo_res = sess.undo()
+    assert undo_res["ok"] is True
+    assert sess.project["profile"] == "default"
+
+    redo_res = sess.redo()
+    assert redo_res["ok"] is True
+    assert sess.project["profile"] == "hayai_fast"
+
+
+def test_session_undo_redo_restores_page_json_and_preserves_masks(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    sess = Session(proj, tmp_path / "proj.json")
+
+    sess.snapshot("edit_text", page_files=[j0])
+    data = json.loads(j0.read_text(encoding="utf-8"))
+    entry = next(iter(data.values()))
+    entry["regions"][0]["translation"] = "早上好"
+    _locked_save_json(j0, data)
+
+    undo_res = sess.undo()
+    assert undo_res["ok"] is True
+    restored = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    assert restored["regions"][0]["translation"] == ""
+    assert restored["mask_raw"] == "BASE64_MASK_DATA"
+    assert restored["paint_overlay"] == "PAINT_LAYER"
+
+    redo_res = sess.redo()
+    assert redo_res["ok"] is True
+    reapplied = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    assert reapplied["regions"][0]["translation"] == "早上好"
+
+
+def test_session_undo_restores_deleted_region(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    sess = Session(proj, tmp_path / "proj.json")
+
+    before = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]
+    assert len(before) == 3
+
+    sess.snapshot("region_delete:0:1", page_files=[j0])
+    data = json.loads(j0.read_text(encoding="utf-8"))
+    entry = next(iter(data.values()))
+    entry["regions"].pop(1)
+    _locked_save_json(j0, data)
+
+    after_del = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]
+    assert len(after_del) == 2
+
+    undo_res = sess.undo()
+    assert undo_res["ok"] is True
+    restored_entry = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    assert restored_entry["regions"] == before
+    assert restored_entry["mask_raw"] == "BASE64_MASK_DATA"
+
+    redo_res = sess.redo()
+    assert redo_res["ok"] is True
+    redeleted = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]
+    assert len(redeleted) == 2
+
+
+def test_locked_save_json_atomic_and_concurrent(tmp_path: Path) -> None:
+    target = tmp_path / "concurrent.json"
+    errors: list[Exception] = []
+
+    def writer(idx: int) -> None:
+        try:
+            for step in range(8):
+                payload = {"worker": idx, "step": step, "items": list(range(step + 1))}
+                _locked_save_json(target, payload, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    loaded = json.loads(target.read_text(encoding="utf-8"))
+    assert "worker" in loaded and "step" in loaded and isinstance(loaded["items"], list)
+
+
+# ---------------------------------------------------------------------------
+# manifest.py tests (9)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("…", True),
+        ("！？", True),
+        ("♡", True),
+        ("01", True),
+        ("——", True),
+        ("♪★", True),
+        ("   ", True),
+        ("おはよう", False),
+        ("你好", False),
+        ("Hello!", False),
+        ("01a", False),
+    ],
+)
+def test_is_punctuation_only_cases(text: str, expected: bool) -> None:
+    assert is_punctuation_only(text) is expected
+
+
+def test_export_manifest_strips_masks_and_overlays(tmp_path: Path) -> None:
+    proj, *_ = _make_two_page_workspace(tmp_path)
+    manifest = export_manifest(proj)
+    serialized = json.dumps(manifest, ensure_ascii=False)
+    for forbidden in ("mask_raw", "BASE64_MASK_DATA", "paint_overlay", "PAINT_LAYER", "paste_overlays"):
+        assert forbidden not in serialized
+
+
+def test_export_manifest_dedup_pool_and_punct_passthrough(tmp_path: Path) -> None:
+    proj, *_ = _make_two_page_workspace(tmp_path)
+    manifest = export_manifest(proj)
+    assert manifest["dedup_count"] == 1
+    assert manifest["dedup_saved_regions"] == 1
+    assert manifest["dedup_texts"] == {"D0": "おはよう"}
+    assert manifest["dedup_map"] == {"D0": [[0, 0], [1, 0]]}
+    assert manifest["punct_skipped"] == 1
+    assert manifest["punct_passthrough"] == {"0:1": "…！？"}
+    assert "#D\nD0\tおはよう" in manifest["tsv"]
+    assert "#P0" in manifest["tsv"]
+    assert "#P1" in manifest["tsv"]
+
+
+def test_export_manifest_untranslated_only_and_multiline_escape(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    data = json.loads(j0.read_text(encoding="utf-8"))
+    next(iter(data.values()))["regions"][2]["translation"] = "第一行\n第二行"
+    j0.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    untrans = export_manifest(proj, untranslated_only=True)
+    assert "一行目\\n二行目" not in untrans["tsv"]
+
+    all_manifest = export_manifest(proj, untranslated_only=False)
+    assert "2\t一行目\\n二行目" in all_manifest["tsv"]
+
+
+def test_parse_patch_text_compact_tsv_with_style_column() -> None:
+    raw = "#D\nD0\t早上好\n#P0\n2\t第一行\\n第二行\tbold_shout\n#P1\n1\t走吧\n"
+    parsed = parse_patch_text(raw)
+    assert parsed["dedup"]["D0"] == {"translation": "早上好"}
+    assert parsed["pages"][0][2] == {"translation": "第一行\n第二行", "style_preset": "bold_shout"}
+    assert parsed["pages"][1][1] == {"translation": "走吧"}
+
+
+def test_parse_patch_text_json_formats() -> None:
+    structured = json.dumps(
+        {
+            "dedup": {"D0": "早上好"},
+            "pages": {"0": {"2": {"translation": "第一行\\n第二行"}}},
+        }
+    )
+    p1 = parse_patch_text(structured)
+    assert p1["dedup"]["D0"]["translation"] == "早上好"
+    assert p1["pages"][0][2]["translation"] == "第一行\n第二行"
+
+    list_fmt = json.dumps({"translations": [{"id": "D1", "translation": "嗯"}, {"id": "1:0", "translation": "出发"}]})
+    p2 = parse_patch_text(list_fmt)
+    assert p2["dedup"]["D1"]["translation"] == "嗯"
+    assert p2["pages"][1][0]["translation"] == "出发"
+
+    flat_fmt = json.dumps({"D0": "早", "0:1": "哎"})
+    p3 = parse_patch_text(flat_fmt)
+    assert p3["dedup"]["D0"]["translation"] == "早"
+    assert p3["pages"][0][1]["translation"] == "哎"
+
+
+def test_apply_translations_expands_dedup_and_punct_preserves_masks(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+    export_manifest(proj)
+    patch_obj = parse_patch_text("#D\nD0\t早上好\n#P0\n2\t第一行\\n第二行\temphasis\n#P1\n1\t走吧\n")
+    receipt = apply_translations(
+        proj,
+        patch_obj,
+        styles_presets={"emphasis": {"font_color": "#ff0000", "stroke_color": "#ffffff"}},
+    )
+
+    assert receipt["pages_updated"] == 2
+    assert receipt["dedup_expanded"] == 2
+    assert receipt["punct_filled"] == 1
+    assert receipt["missing"] == []
+
+    e0 = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    e1 = next(iter(json.loads(j1.read_text(encoding="utf-8")).values()))
+    assert e0["regions"][0]["translation"] == "早上好"
+    assert e0["regions"][1]["translation"] == "…！？"
+    assert e0["regions"][2]["translation"] == "第一行\n第二行"
+    assert e0["regions"][2]["fg_colors"] == [255, 0, 0]
+    assert e0["regions"][2]["bg_colors"] == [255, 255, 255]
+    assert e0["mask_raw"] == "BASE64_MASK_DATA"
+    assert e0["paint_overlay"] == "PAINT_LAYER"
+    assert e0["paste_overlays"] == [{"id": "ov1"}]
+    assert e0["skip_font_scaling"] is False
+    assert e1["regions"][0]["translation"] == "早上好"
+    assert e1["regions"][1]["translation"] == "走吧"
+
+
+def test_apply_translations_removes_original_txt_by_default(tmp_path: Path) -> None:
+    proj, p0, _p1, _j0, _j1 = _make_two_page_workspace(tmp_path)
+    orig_txt = p0.parent / "manga_translator_work" / "originals" / f"{p0.stem}_original.txt"
+    orig_txt.parent.mkdir(parents=True, exist_ok=True)
+    orig_txt.write_text("stale original", encoding="utf-8")
+
+    export_manifest(proj)
+    receipt = apply_translations(proj, parse_patch_text("#D\nD0\t早\n#P0\n2\t行\n#P1\n1\t走\n"))
+    assert receipt["original_txt_removed"] == 1
+    assert not orig_txt.exists()
+
+
+def test_apply_translations_keep_original_txt_true(tmp_path: Path) -> None:
+    proj, p0, _p1, _j0, _j1 = _make_two_page_workspace(tmp_path)
+    orig_txt = p0.parent / "manga_translator_work" / "originals" / f"{p0.stem}_original.txt"
+    orig_txt.parent.mkdir(parents=True, exist_ok=True)
+    orig_txt.write_text("keep me", encoding="utf-8")
+
+    export_manifest(proj)
+    receipt = apply_translations(
+        proj,
+        parse_patch_text("#D\nD0\t早\n#P0\n2\t行\n#P1\n1\t走\n"),
+        keep_original_txt=True,
+    )
+    assert receipt["original_txt_removed"] == 0
+    assert orig_txt.exists()
+
+
+# ---------------------------------------------------------------------------
+# styles.py tests (4)
+# ---------------------------------------------------------------------------
+
+
+def test_load_style_presets_from_repo_config(tmp_path: Path) -> None:
+    cfg = tmp_path / "config" / "config.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps({"app": {"saved_style_presets": {"narrator": {"font_size": 28, "font_color": "#112233"}}}}),
+        encoding="utf-8",
+    )
+    presets = load_style_presets(repo_root=tmp_path)
+    assert "narrator" in presets
+    assert presets["narrator"]["font_size"] == 28
+
+
+def test_apply_style_to_region_syncs_hex_and_rgb_colors() -> None:
+    reg: dict[str, Any] = {}
+    apply_style_to_region(
+        reg,
+        {
+            "font_color": "#336699",
+            "bg_colors": [10, 20, 30],
+            "direction": "竖排",
+            "alignment": "Center",
+            "stroke_width": 2.5,
+        },
+    )
+    assert reg["font_color"] == "#336699"
+    assert reg["fg_colors"] == [51, 102, 153]
+    assert reg["stroke_color"] == "#0a141e"
+    assert reg["bg_colors"] == [10, 20, 30]
+    assert reg["direction"] == "vertical"
+    assert reg["alignment"] == "center"
+    assert reg["stroke_width"] == 2.5
+
+
+def test_apply_preset_to_page_selected_and_all(tmp_path: Path) -> None:
+    _proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    presets = {"shout": {"font_color": "#ff0000", "font_size": 42}}
+
+    res_sel = apply_preset_to_page(j0, [0], "shout", presets, all_regions=False)
+    assert res_sel["regions_updated"] == 1
+    regs = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]
+    assert regs[0]["fg_colors"] == [255, 0, 0]
+    assert "fg_colors" not in regs[1]
+
+    res_all = apply_preset_to_page(j0, [], "shout", presets, all_regions=True)
+    assert res_all["regions_updated"] == 3
+    regs_all = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]
+    assert all(r["font_size"] == 42 for r in regs_all)
+
+
+def test_apply_preset_missing_raises(tmp_path: Path) -> None:
+    _proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    with pytest.raises(ValueError, match="not found"):
+        apply_preset_to_page(j0, [0], "missing_preset", {})
+
+
+# ---------------------------------------------------------------------------
+# gemlatch_translator.py tests (8)
+# ---------------------------------------------------------------------------
+
+
+def test_slice_manifest_batches_keeps_whole_pages() -> None:
+    manifest = {
+        "entries": {
+            "dedup": {"D0": "a"},
+            "pages": {
+                "0": [{"id": 0, "text": "b"}, {"id": 1, "text": "c"}],
+                "1": [{"id": 0, "text": "d"}, {"id": 1, "text": "e"}],
+            },
+        }
+    }
+    batches = gl_mod.slice_manifest_batches(manifest, max_regions_per_batch=3)
+    assert len(batches) == 2
+    assert batches[0]["expected_dedup_ids"] == ["D0"]
+    assert batches[0]["expected_page_regions"] == [[0, 0], [0, 1]]
+    assert batches[1]["expected_page_regions"] == [[1, 0], [1, 1]]
+
+
+def test_slice_manifest_batches_splits_oversized_page() -> None:
+    manifest = {
+        "entries": {
+            "dedup": {},
+            "pages": {"0": [{"id": i, "text": f"t{i}"} for i in range(5)]},
+        }
+    }
+    batches = gl_mod.slice_manifest_batches(manifest, max_regions_per_batch=2)
+    assert [b["region_count"] for b in batches] == [2, 2, 1]
+
+
+def test_extract_translation_block_with_and_without_fences() -> None:
+    bare = {"summary": "done\n<<<TRANSLATIONS_START>>>\n#P0\n0\t你好\n<<<TRANSLATIONS_END>>>\n"}
+    assert gl_mod.extract_translation_block(bare) == "#P0\n0\t你好"
+
+    fenced = {
+        "web_reply": (
+            "<<<TRANSLATIONS_START>>>\n"
+            "```tsv\n#D\nD0\t早安\n```\n"
+            "<<<TRANSLATIONS_END>>>"
+        )
+    }
+    assert gl_mod.extract_translation_block(fenced) == "#D\nD0\t早安"
+    assert gl_mod.extract_translation_block({"summary": "no markers here"}) is None
+
+
+def test_find_missing_entries_detects_dedup_and_regions() -> None:
+    batch = {
+        "expected_dedup_ids": ["D0", "D1"],
+        "expected_page_regions": [[0, 1], [0, 2]],
+    }
+    parsed = {
+        "dedup": {"D0": {"translation": "早"}, "D1": {"translation": "  "}},
+        "pages": {0: {1: {"translation": "好"}}},
+    }
+    missing = gl_mod.find_missing_entries(batch, parsed)
+    assert missing == {
+        "missing_dedup": ["D1"],
+        "missing_regions": [[0, 2]],
+        "missing_count": 2,
+    }
+
+
+def test_translate_via_gemlatch_batches_and_missing_retry(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "gemlatch"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    manifest = {
+        "entries": {
+            "dedup": {"D0": "おはよう"},
+            "pages": {
+                "0": [{"id": 1, "text": "ありがとう"}, {"id": 2, "text": "さようなら"}],
+                "1": [{"id": 0, "text": "行くぞ"}],
+            },
+        }
+    }
+    recorded_cmds: list[list[str]] = []
+    replies = [
+        # Batch 1 omits region 2 intentionally -> triggers --continue retry.
+        "<<<TRANSLATIONS_START>>>\n#D\nD0\t早上好\n#P0\n1\t谢谢\n<<<TRANSLATIONS_END>>>",
+        # Retry fills missing region 2.
+        "<<<TRANSLATIONS_START>>>\n#P0\n2\t再见\n<<<TRANSLATIONS_END>>>",
+        # Batch 2 continues same chat.
+        "<<<TRANSLATIONS_START>>>\n#P1\n0\t走吧\n<<<TRANSLATIONS_END>>>",
+    ]
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> types.SimpleNamespace:
+        recorded_cmds.append(list(cmd))
+        report_idx = cmd.index("--report-path") + 1
+        report_path = Path(cmd[report_idx])
+        summary_text = replies.pop(0)
+        report_path.write_text(json.dumps({"summary": summary_text}, ensure_ascii=False), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(gl_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(gl_mod.subprocess, "run", side_effect=fake_run),
+    ):
+        result = gl_mod.translate_via_gemlatch(
+            {"glossary": {"おはよう": "早上好"}},
+            manifest,
+            batch_regions=3,
+            max_retries=2,
+            gemlatch_bin=str(fake_bin),
+        )
+
+    assert len(recorded_cmds) == 3
+    assert "--new-chat" in recorded_cmds[0] and "--mention" in recorded_cmds[0]
+    assert "--new-chat" in recorded_cmds[1] and "--mention" in recorded_cmds[1] and "--continue" not in recorded_cmds[1]
+    assert "--continue" in recorded_cmds[2] and "--new-chat" not in recorded_cmds[2]
+    assert result["batches"] == 2
+    assert result["missing"]["missing_count"] == 0
+    assert result["patch"]["dedup"]["D0"]["translation"] == "早上好"
+    assert result["patch"]["pages"][0][2]["translation"] == "再见"
+    assert result["patch"]["pages"][1][0]["translation"] == "走吧"
+
+
+def test_translate_via_gemlatch_gateway_unreachable_exit_10() -> None:
+    with patch.object(
+        gl_mod,
+        "check_gemlatch_health",
+        return_value={"ok": False, "error": "gateway_unreachable", "detail": "refused"},
+    ):
+        with pytest.raises(gl_mod.GemlatchError) as exc_info:
+            gl_mod.translate_via_gemlatch({}, {"entries": {"dedup": {}, "pages": {}}})
+    assert exc_info.value.exit_code == 10
+    assert exc_info.value.error == "gateway_unreachable"
+
+
+def test_translate_via_gemlatch_needs_human_exit_4(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "gemlatch"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    manifest = {"entries": {"dedup": {}, "pages": {"0": [{"id": 0, "text": "テスト"}]}}}
+
+    fake_proc = types.SimpleNamespace(returncode=4, stdout="", stderr="login required")
+    with (
+        patch.object(gl_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(gl_mod.subprocess, "run", return_value=fake_proc),
+    ):
+        with pytest.raises(gl_mod.GemlatchError) as exc_info:
+            gl_mod.translate_via_gemlatch({}, manifest, gemlatch_bin=str(fake_bin))
+    assert exc_info.value.exit_code == 4
+    assert exc_info.value.error == "needs_human"
+
+
+def test_load_prompt_instructions_yaml_json_txt(tmp_path: Path) -> None:
+    txt_file = tmp_path / "rules.txt"
+    txt_file.write_text("  Keep tone natural.  ", encoding="utf-8")
+    assert gl_mod.load_prompt_instructions(str(txt_file)) == "Keep tone natural."
+
+    json_file = tmp_path / "rules.json"
+    json_file.write_text(json.dumps({"style": "casual"}), encoding="utf-8")
+    assert '"style": "casual"' in gl_mod.load_prompt_instructions(str(json_file))
+
+    yaml_file = tmp_path / "rules.yaml"
+    yaml_file.write_text("style: witty\nnotes: Keep honorifics\n", encoding="utf-8")
+    loaded_yaml = gl_mod.load_prompt_instructions(str(yaml_file))
+    assert "witty" in loaded_yaml and "honorifics" in loaded_yaml
+
+
+# ---------------------------------------------------------------------------
+# manga_backend.py & export.py hardening tests (3)
+# ---------------------------------------------------------------------------
+
+
+def test_backend_runner_checks_translation_error_before_error() -> None:
+    compile(_RUNNER_SCRIPT, "<backend_runner>", "exec")
+    expr = 'getattr(ctx, "translation_error", None) or getattr(ctx, "error", None)'
+    assert expr in _RUNNER_SCRIPT
+
+    assert eval(expr, {"ctx": types.SimpleNamespace(translation_error="tr_err", error=None)}) == "tr_err"
+    assert eval(expr, {"ctx": types.SimpleNamespace(translation_error=None, error="gen_err")}) == "gen_err"
+    assert eval(expr, {"ctx": types.SimpleNamespace(translation_error=None, error=None)}) is None
+
+
+def test_run_pipeline_cmd_mode_stdin_stdout(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+    translator_py = tmp_path / "fake_tr.py"
+    translator_py.write_text(
+        "import sys\n"
+        "text = sys.stdin.buffer.read().decode('utf-8')\n"
+        "out = []\n"
+        "for line in text.splitlines():\n"
+        "    if '\\t' in line:\n"
+        "        k, v = line.split('\\t', 1)\n"
+        "        out.append(f'{k}\\tZH:{v}')\n"
+        "    else:\n"
+        "        out.append(line)\n"
+        "sys.stdout.buffer.write('\\n'.join(out).encode('utf-8'))\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{sys.executable}" "{translator_py}"'
+
+    with patch.object(export_mod, "run_extract", return_value={"ok": True, "processed": 2, "failed": 0, "log_file": ""}):
+        res = export_mod.run_pipeline(proj, via="cmd", translate_cmd=cmd, no_render=True)
+
+    assert res["ok"] is True
+    assert res["stages"]["translate_cmd"]["ok"] is True
+    assert res["stages"]["apply"]["regions_updated"] == 4
+    e0 = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    e1 = next(iter(json.loads(j1.read_text(encoding="utf-8")).values()))
+    assert e0["regions"][0]["translation"] == "ZH:おはよう"
+    assert e0["regions"][1]["translation"] == "…！？"
+    assert e1["regions"][0]["translation"] == "ZH:おはよう"
+    assert e1["regions"][1]["translation"] == "ZH:行くぞ"
+
+
+def test_run_pipeline_cmd_mode_handoff_without_cmd(tmp_path: Path) -> None:
+    proj, *_ = _make_two_page_workspace(tmp_path)
+    with patch.object(export_mod, "run_extract", return_value={"ok": True, "processed": 2, "failed": 0, "log_file": ""}):
+        res = export_mod.run_pipeline(proj, via="cmd", no_render=True)
+
+    assert res["ok"] is True
+    tsv_path = Path(res["stages"]["cmd_handoff"]["tsv_path"])
+    assert tsv_path.is_file()
+    assert "#D" in res["tsv"]
+
+
+# ---------------------------------------------------------------------------
+# manga_translator_cli.py tests (9)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_help_lists_all_command_groups() -> None:
+    runner = CliRunner()
+    res = runner.invoke(cli_mod.cli, ["--help"])
+    assert res.exit_code == 0
+    for grp in ("project", "config", "extract", "translate", "text", "region", "style", "render", "pipeline", "session", "repl"):
+        assert grp in res.output
+
+
+def test_cli_project_new_info_status_profiles_json(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch01"
+    _write_dummy_image(ch_dir / "1.png")
+    proj_file = tmp_path / "proj.json"
+    runner = CliRunner()
+
+    r_new = runner.invoke(cli_mod.cli, ["--json", "project", "new", str(ch_dir), "-o", str(proj_file)])
+    assert r_new.exit_code == 0
+    assert json.loads(r_new.output)["page_count"] == 1
+
+    r_info = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "project", "info"])
+    assert r_info.exit_code == 0
+    assert json.loads(r_info.output)["ok"] is True
+
+    r_status = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "project", "status"])
+    assert r_status.exit_code == 0
+    assert json.loads(r_status.output)["pages"][0]["status"] == "pending"
+
+    r_prof = runner.invoke(cli_mod.cli, ["--json", "project", "profiles"])
+    assert r_prof.exit_code == 0
+    assert len(json.loads(r_prof.output)["profiles"]) >= 4
+
+
+def test_cli_config_set_unset_autosave_and_dry_run(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch01"
+    _write_dummy_image(ch_dir / "1.png")
+    proj_file = tmp_path / "proj.json"
+    runner = CliRunner()
+
+    runner.invoke(cli_mod.cli, ["--json", "project", "new", str(ch_dir), "-o", str(proj_file)])
+
+    r_set = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "config", "set", "ocr.ocr", "baberu_ocr"])
+    assert r_set.exit_code == 0
+    assert json.loads(proj_file.read_text(encoding="utf-8"))["config_overrides"]["ocr"]["ocr"] == "baberu_ocr"
+
+    r_dry = runner.invoke(
+        cli_mod.cli,
+        ["--json", "--dry-run", "--project", str(proj_file), "config", "set", "ocr.ocr", "should_not_save"],
+    )
+    assert r_dry.exit_code == 0
+    assert json.loads(proj_file.read_text(encoding="utf-8"))["config_overrides"]["ocr"]["ocr"] == "baberu_ocr"
+
+    r_unset = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "config", "unset", "ocr.ocr"])
+    assert r_unset.exit_code == 0
+    assert json.loads(r_unset.output)["removed"] is True
+    assert "ocr" not in json.loads(proj_file.read_text(encoding="utf-8"))["config_overrides"].get("ocr", {})
+
+
+def test_cli_text_export_output_json_compact_receipt(tmp_path: Path) -> None:
+    proj, *_ = _make_two_page_workspace(tmp_path)
+    proj_file = tmp_path / "proj.json"
+    save_project(proj, proj_file)
+    out_tsv = tmp_path / "manifest.tsv"
+    runner = CliRunner()
+
+    r_file = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "text", "export", "-o", str(out_tsv)])
+    assert r_file.exit_code == 0
+    receipt = json.loads(r_file.output)
+    assert set(receipt.keys()) == {
+        "ok",
+        "output_file",
+        "pages",
+        "total_candidates",
+        "dedup_count",
+        "dedup_saved_regions",
+        "punct_skipped",
+    }
+    assert "tsv" not in receipt and "entries" not in receipt
+    assert out_tsv.is_file()
+
+    r_full = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "text", "export"])
+    assert r_full.exit_code == 0
+    full_payload = json.loads(r_full.output)
+    assert "tsv" in full_payload and "entries" in full_payload
+
+
+def test_cli_text_export_and_apply_stdin(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, j1 = _make_two_page_workspace(tmp_path)
+    proj_file = tmp_path / "proj.json"
+    save_project(proj, proj_file)
+    runner = CliRunner()
+
+    r_exp = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "text", "export"])
+    assert r_exp.exit_code == 0
+
+    patch_tsv = "#D\nD0\t早安\n#P0\n2\t一行\\n二行\n#P1\n1\t走咯\n"
+    r_app = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "text", "apply", "-"], input=patch_tsv)
+    assert r_app.exit_code == 0
+    assert json.loads(r_app.output)["regions_updated"] == 4
+
+    e0 = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    e1 = next(iter(json.loads(j1.read_text(encoding="utf-8")).values()))
+    assert e0["regions"][0]["translation"] == "早安"
+    assert e1["regions"][1]["translation"] == "走咯"
+
+
+def test_cli_text_apply_missing_file_errors(tmp_path: Path) -> None:
+    proj, *_ = _make_two_page_workspace(tmp_path)
+    proj_file = tmp_path / "proj.json"
+    save_project(proj, proj_file)
+    runner = CliRunner()
+
+    res = runner.invoke(
+        cli_mod.cli,
+        ["--json", "--project", str(proj_file), "text", "apply", str(tmp_path / "does_not_exist.tsv")],
+    )
+    assert res.exit_code == 1
+    payload = json.loads(res.output)
+    assert payload["ok"] is False
+    assert payload["error"] == "FileNotFoundError"
+
+
+def test_cli_region_set_delete_and_session_undo(tmp_path: Path) -> None:
+    proj, _p0, _p1, j0, _j1 = _make_two_page_workspace(tmp_path)
+    proj_file = tmp_path / "proj.json"
+    save_project(proj, proj_file)
+    runner = CliRunner()
+
+    state = cli_mod._CliState()
+    state.json_mode = True
+    state.project_path = proj_file
+    state.session.set_project(open_project(proj_file), proj_file, modified=False)
+
+    r_set = runner.invoke(cli_mod.cli, ["region", "set", "0", "0", "--translation", "你好"], obj=state)
+    assert r_set.exit_code == 0
+    assert next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"][0]["translation"] == "你好"
+
+    r_del = runner.invoke(cli_mod.cli, ["region", "delete", "0", "1"], obj=state)
+    assert r_del.exit_code == 0
+    assert len(next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"]) == 2
+
+    r_undo = runner.invoke(cli_mod.cli, ["session", "undo"], obj=state)
+    assert r_undo.exit_code == 0
+    restored = next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))
+    assert len(restored["regions"]) == 3
+    assert restored["regions"][0]["translation"] == "你好"
+    assert restored["regions"][1]["text"] == "…！？"
+
+
+def test_cli_auto_project_creation_on_inputs(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_auto"
+    img = _write_dummy_image(ch_dir / "1.png")
+    auto_proj = ch_dir / "manga_translator_work" / "cli_project.json"
+    runner = CliRunner()
+    fake_stage = {"ok": True, "processed": 1, "failed": 0, "log_file": "dummy.log", "items": []}
+    fake_pipe = {"ok": True, "via": "gemlatch", "stages": {"extract": fake_stage}}
+
+    with (
+        patch.object(cli_mod, "run_extract", return_value=fake_stage),
+        patch.object(cli_mod, "run_inpaint", return_value=fake_stage),
+        patch.object(cli_mod, "render_pages", return_value=fake_stage),
+        patch.object(cli_mod, "run_pipeline", return_value=fake_pipe),
+    ):
+        r_ext = runner.invoke(cli_mod.cli, ["--json", "extract", "run", str(img)])
+        assert r_ext.exit_code == 0
+        assert auto_proj.is_file()
+
+        r_inp = runner.invoke(cli_mod.cli, ["--json", "render", "inpaint", str(ch_dir)])
+        assert r_inp.exit_code == 0
+
+        r_rnd = runner.invoke(cli_mod.cli, ["--json", "render", "run", str(ch_dir)])
+        assert r_rnd.exit_code == 0
+
+        r_pip = runner.invoke(cli_mod.cli, ["--json", "pipeline", "run", str(ch_dir), "--via", "gemlatch", "--no-render"])
+        assert r_pip.exit_code == 0
+
+
+def test_cli_pipeline_run_passes_translate_cmd(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_cmd"
+    _write_dummy_image(ch_dir / "1.png")
+    proj_file = tmp_path / "proj.json"
+    runner = CliRunner()
+    runner.invoke(cli_mod.cli, ["--json", "project", "new", str(ch_dir), "-o", str(proj_file)])
+
+    with patch.object(
+        cli_mod,
+        "run_pipeline",
+        return_value={"ok": True, "via": "cmd", "stages": {}},
+    ) as mock_pipe:
+        res = runner.invoke(
+            cli_mod.cli,
+            [
+                "--json",
+                "--project",
+                str(proj_file),
+                "pipeline",
+                "run",
+                "--via",
+                "cmd",
+                "--translate-cmd",
+                "python my_tr.py",
+                "--no-render",
+            ],
+        )
+
+    assert res.exit_code == 0
+    assert mock_pipe.call_args.kwargs["translate_cmd"] == "python my_tr.py"
+
+
+class _FakeWorker:
+    def __init__(self, events: list[tuple[str, int, float]], p0_entered_gl: threading.Event, p1_extracted: threading.Event, pages: list[dict[str, Any]]) -> None:
+        self._events = events
+        self._p0_entered_gl = p0_entered_gl
+        self._p1_extracted = p1_extracted
+        self._pages = pages
+
+    def __enter__(self) -> "_FakeWorker":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        pass
+
+    def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+        img = Path(image_paths[0])
+        pidx = 0 if img.stem == "1" else 1
+        t = threading.Event()
+        import time as _t
+        self._events.append((f"{stage}_start", pidx, _t.monotonic()))
+        if stage == "extract":
+            if pidx == 0:
+                # Wait briefly or proceed; p0 goes to GL.
+                pass
+            else:
+                # Ensure p0 is already in GL before p1 finishes extracting.
+                self._p0_entered_gl.wait(timeout=2.0)
+            jp = _write_page_json(
+                img,
+                [{"text": f"台詞_{pidx}", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}],
+            )
+            self._pages[pidx]["json_path"] = str(jp)
+            if pidx == 1:
+                self._p1_extracted.set()
+            self._events.append((f"{stage}_end", pidx, _t.monotonic()))
+            return {"ok": True, "items": [{"json_path": str(jp)}]}
+        if stage == "inpaint":
+            self._events.append((f"{stage}_end", pidx, _t.monotonic()))
+            return {"ok": True, "items": [{"inpainted_path": str(img)}]}
+        if stage == "render":
+            out_dir = img.parent / "Chinese"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file = out_dir / f"{img.stem}.png"
+            out_file.write_bytes(b"PNG")
+            self._events.append((f"{stage}_end", pidx, _t.monotonic()))
+            return {"ok": True, "items": [{"output_path": str(out_file)}]}
+        return {"ok": True, "items": []}
+
+
+def test_concurrent_pipeline_overlap_and_cache(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_conc"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    proj = create_project([str(ch_dir)], profile="default")
+
+    events: list[tuple[str, int, float]] = []
+    p0_entered_gl = threading.Event()
+    p1_extracted = threading.Event()
+    call_count = 0
+    lock = threading.Lock()
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        import time as _t
+        with lock:
+            call_count += 1
+            n = call_count
+        if n == 1:
+            p0_entered_gl.set()
+            self_wait = p1_extracted.wait(timeout=2.0)
+            assert self_wait, "Expected GPU to extract page 1 while page 0 is in GemLatch"
+            events.append(("gl_p0", 0, _t.monotonic()))
+            tsv = "<<<TRANSLATIONS_START>>>\n#P0\n0\t你好世界\n<<<TRANSLATIONS_END>>>"
+        else:
+            events.append(("gl_p1", 1, _t.monotonic()))
+            tsv = "<<<TRANSLATIONS_START>>>\n#P1\n0\t你好世界\n<<<TRANSLATIONS_END>>>"
+        return {"summary": tsv}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            inpaint=True,
+            worker_factory=lambda: _FakeWorker(events, p0_entered_gl, p1_extracted, proj["pages"]),
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert res["extracted_pages"] == 2
+    assert res["translated_pages"] == 2
+    assert res["rendered_pages"] == 2
+    assert call_count == 2
+
+
+def test_concurrent_pipeline_retry_fresh_chat_and_guidelines(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_retry"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(p0, [{"text": "テスト", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+    proj["glossary"] = {"テスト": "测试"}
+
+    invocations: list[tuple[bool, str]] = []
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        invocations.append((bool(kwargs.get("continue_chat")), task_text))
+        if len(invocations) == 1:
+            return {"summary": "no block"}
+        return {"summary": "<<<TRANSLATIONS_START>>>\n#P0\n0\t测试\n<<<TRANSLATIONS_END>>>"}
+
+    class _NoExtractWorker:
+        def __enter__(self) -> "_NoExtractWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            if stage == "render":
+                out = Path(image_paths[0]).parent / "Chinese" / "1.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            max_retries=2,
+            worker_factory=_NoExtractWorker,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert len(invocations) == 2
+    retry_continue_chat, retry_prompt = invocations[1]
+    assert retry_continue_chat is False
+    assert "GLOSSARY:" in retry_prompt
+    assert "テスト => 测试" in retry_prompt
+
+
+def test_concurrent_pipeline_refusal_skip_does_not_stall(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_refusal"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "NG", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "OK", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        if "#P0" in task_text:
+            return {"summary": "I cannot fulfill this request due to safety policy."}
+        return {"summary": "<<<TRANSLATIONS_START>>>\n#P1\n0\t好的\n<<<TRANSLATIONS_END>>>"}
+
+    class _NoExtractWorker:
+        def __init__(self) -> None:
+            self.stages: list[tuple[str, str]] = []
+        def __enter__(self) -> "_NoExtractWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            stem = Path(image_paths[0]).stem
+            self.stages.append((stage, stem))
+            if stage == "render":
+                out = Path(image_paths[0]).parent / "Chinese" / f"{stem}.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    worker_holder: list[_NoExtractWorker] = []
+
+    def _factory() -> _NoExtractWorker:
+        w = _NoExtractWorker()
+        worker_holder.append(w)
+        return w
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            max_retries=1,
+            skip_on_refusal=True,
+            worker_factory=_factory,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert len(res["skipped_pages"]) == 1
+    assert res["skipped_pages"][0]["page"] == 0
+    assert res["rendered_pages"] == 1
+    assert ("render", "1") not in worker_holder[0].stages
+    assert ("inpaint", "1") not in worker_holder[0].stages
+    assert ("render", "2") in worker_holder[0].stages
+
+
+def test_concurrent_pipeline_inpaint_with_no_render(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_inpaint_only"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(p0, [{"text": "台词", "translation": "台词", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    calls: list[str] = []
+
+    class _InpaintWorker:
+        def __enter__(self) -> "_InpaintWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            calls.append(stage)
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            inpaint=True,
+            no_render=True,
+            worker_factory=_InpaintWorker,
+            invoke_gemlatch_fn=lambda *a, **kw: {"summary": ""},
+        )
+
+    assert res["ok"] is True
+    assert calls == ["inpaint"]
+    assert res["rendered_pages"] == 0
+
+
+def test_concurrent_pipeline_stage_failures_recorded(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_fail"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p1, [{"text": "待翻", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    class _FailWorker:
+        def __enter__(self) -> "_FailWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            if stage == "extract":
+                return {"ok": False, "error": "extract boom", "items": []}
+            if stage == "render":
+                return {"ok": False, "error": "render boom", "items": []}
+            return {"ok": True, "items": []}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            worker_factory=_FailWorker,
+            invoke_gemlatch_fn=lambda *a, **kw: {"summary": "<<<TRANSLATIONS_START>>>\n#P1\n0\t已翻\n<<<TRANSLATIONS_END>>>"},
+        )
+
+    assert res["ok"] is False
+    assert res["extracted_pages"] == 0
+    assert res["rendered_pages"] == 0
+    assert any(f["stage"] == "extract" and f["page"] == 0 for f in res["failed_pages"])
+    assert any(f["stage"] == "render" and f["page"] == 1 for f in res["failed_pages"])
+
+
+def test_run_pipeline_serial_gemlatch_forwards_params_and_logs(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_serial"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(p0, [{"text": "原文", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    captured: dict[str, Any] = {}
+
+    def fake_translate_via_gemlatch(project: Any, manifest: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "batches": 1,
+            "translated_dedup": 1,
+            "translated_regions": 1,
+            "missing": [],
+            "skipped_batches": [{"batch": 0, "reason": "refusal"}],
+            "log_file": str(tmp_path / "gemlatch.jsonl"),
+            "patch": {"dedup": {}, "pages": {}},
+        }
+
+    with (
+        patch.object(export_mod, "run_extract", return_value={"ok": True, "processed": 1, "items": []}),
+        patch.object(export_mod, "translate_via_gemlatch", side_effect=fake_translate_via_gemlatch),
+        patch.object(export_mod, "apply_translations", return_value={"ok": True}),
+    ):
+        summary = export_mod.run_pipeline(
+            proj,
+            via="gemlatch",
+            concurrent=False,
+            no_render=True,
+            skip_on_refusal=False,
+            multimodal_max_size=960,
+            delete_old_chat=False,
+        )
+
+    assert captured["skip_on_refusal"] is False
+    assert captured["multimodal_max_size"] == 960
+    assert captured["delete_old_chat"] is False
+    assert summary["stages"]["translate_gemlatch"]["skipped_batches"] == [{"batch": 0, "reason": "refusal"}]
+    assert summary["stages"]["translate_gemlatch"]["log_file"] == str(tmp_path / "gemlatch.jsonl")
+    assert summary["log_file"] == str(tmp_path / "gemlatch.jsonl")
+
+
+def test_concurrent_pipeline_gpu_exception_exits_translator_promptly(tmp_path: Path) -> None:
+    import time
+
+    ch_dir = tmp_path / "ch_boom"
+    _write_dummy_image(ch_dir / "1.png")
+    proj = create_project([str(ch_dir)], profile="default")
+
+    class _BoomWorker:
+        def __enter__(self) -> "_BoomWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("gpu crashed")
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        t0 = time.monotonic()
+        try:
+            export_mod.run_concurrent_pipeline(
+                proj,
+                preset="chinese_png",
+                worker_factory=_BoomWorker,
+                invoke_gemlatch_fn=lambda *a, **kw: {"summary": ""},
+            )
+            assert False, "expected RuntimeError"
+        except RuntimeError as exc:
+            assert "gpu crashed" in str(exc)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+
+
+def test_concurrent_pipeline_resume_skips_extracted_and_translated(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_resume"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    p2 = _write_dummy_image(ch_dir / "3.png")
+    _write_page_json(p0, [{"text": "已翻", "translation": "已翻", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "待翻", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    extracted_pages: list[str] = []
+    gl_calls: list[str] = []
+
+    class _ResumeWorker:
+        def __enter__(self) -> "_ResumeWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            img = Path(image_paths[0])
+            if stage == "extract":
+                extracted_pages.append(img.stem)
+                jp = _write_page_json(img, [{"text": "新页", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+                return {"ok": True, "items": [{"json_path": str(jp)}]}
+            if stage == "render":
+                out = img.parent / "Chinese" / f"{img.stem}.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": [{"inpainted_path": str(img)}]}
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        gl_calls.append(task_text)
+        if "#P1" in task_text:
+            return {"summary": "<<<TRANSLATIONS_START>>>\n#P1\n0\t已译1\n<<<TRANSLATIONS_END>>>"}
+        return {"summary": "<<<TRANSLATIONS_START>>>\n#P2\n0\t已译2\n<<<TRANSLATIONS_END>>>"}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            worker_factory=_ResumeWorker,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert extracted_pages == ["3"]
+    assert len(gl_calls) == 2
+    assert all("#P0" not in t for t in gl_calls)
+
+
+def test_cli_pipeline_run_help_includes_concurrent_options() -> None:
+    runner = CliRunner()
+    res = runner.invoke(cli_mod.cli, ["pipeline", "run", "--help"])
+    assert res.exit_code == 0
+    for opt in (
+        "--concurrent",
+        "--no-concurrent",
+        "--skip-on-refusal",
+        "--multimodal",
+        "--multimodal-max-size",
+        "--prompt-refresh-every",
+        "--max-retries",
+        "--batch-pages",
+    ):
+        assert opt in res.output
+
+
+def test_concurrent_pipeline_default_batch_pages_5_splits_6_pages(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_batch6"
+    for i in range(6):
+        p = _write_dummy_image(ch_dir / f"{i + 1}.png")
+        _write_page_json(p, [{"text": f"台词{i}", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+    calls: list[str] = []
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(task_text)
+        lines = ["<<<TRANSLATIONS_START>>>"]
+        for line in task_text.splitlines():
+            if line.startswith("#P"):
+                pidx = int(line[2:].strip())
+                lines.append(f"#P{pidx}")
+                lines.append(f"0\t译文{pidx}")
+        lines.append("<<<TRANSLATIONS_END>>>")
+        return {"summary": "\n".join(lines)}
+
+    class _NoExtractWorker:
+        def __enter__(self) -> "_NoExtractWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            stem = Path(image_paths[0]).stem
+            if stage == "render":
+                out = Path(image_paths[0]).parent / "Chinese" / f"{stem}.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            worker_factory=_NoExtractWorker,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert res["translated_pages"] == 6
+    assert res["rendered_pages"] == 6
+    assert len(calls) == 2
+    assert sum(1 for p in range(6) if f"#P{p}" in calls[0]) == 5
+    assert sum(1 for p in range(6) if f"#P{p}" in calls[1]) == 1
+
+
+def test_concurrent_pipeline_batch_fallback_to_single_page_retry(tmp_path: Path) -> None:
+    ch_dir = tmp_path / "ch_fallback"
+    for i in range(3):
+        p = _write_dummy_image(ch_dir / f"{i + 1}.png")
+        _write_page_json(p, [{"text": f"行{i}", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+    calls: list[str] = []
+
+    def fake_invoke(binary: str, task_text: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(task_text)
+        page_headers = [line.strip() for line in task_text.splitlines() if line.startswith("#P")]
+        if len(page_headers) > 1:
+            return {"summary": "PERMISSION_DENIED: content policy refusal"}
+        if page_headers == ["#P0"]:
+            return {"summary": "<<<TRANSLATIONS_START>>>\n#P0\n0\t译0\n<<<TRANSLATIONS_END>>>"}
+        if page_headers == ["#P1"]:
+            return {"summary": "PERMISSION_DENIED: blocked by safety"}
+        if page_headers == ["#P2"]:
+            return {"summary": "<<<TRANSLATIONS_START>>>\n#P2\n0\t译2\n<<<TRANSLATIONS_END>>>"}
+        return {"summary": ""}
+
+    class _NoExtractWorker:
+        def __init__(self) -> None:
+            self.stages: list[tuple[str, str]] = []
+        def __enter__(self) -> "_NoExtractWorker":
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def run_stage(self, stage: str, image_paths: list[str], **kwargs: Any) -> dict[str, Any]:
+            stem = Path(image_paths[0]).stem
+            self.stages.append((stage, stem))
+            if stage == "render":
+                out = Path(image_paths[0]).parent / "Chinese" / f"{stem}.png"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": [{"inpainted_path": image_paths[0]}]}
+
+    holder: list[_NoExtractWorker] = []
+
+    def _factory() -> _NoExtractWorker:
+        w = _NoExtractWorker()
+        holder.append(w)
+        return w
+
+    with (
+        patch.object(export_mod, "check_gemlatch_health", return_value={"ok": True}),
+        patch.object(export_mod, "find_gemlatch_binary", return_value="/bin/gemlatch"),
+    ):
+        res = export_mod.run_concurrent_pipeline(
+            proj,
+            preset="chinese_png",
+            batch_pages=5,
+            max_retries=2,
+            skip_on_refusal=True,
+            worker_factory=_factory,
+            invoke_gemlatch_fn=fake_invoke,
+        )
+
+    assert res["ok"] is True
+    assert res["rendered_pages"] == 2
+    assert len(res["skipped_pages"]) == 1
+    assert res["skipped_pages"][0]["page"] == 1
+    assert ("render", "2") not in holder[0].stages
+    assert ("render", "1") in holder[0].stages
+    assert ("render", "3") in holder[0].stages
+    assert sum(1 for t in calls if "#P1" in t and len([l for l in t.splitlines() if l.startswith("#P")]) == 1) == 2
+
+
+def test_cli_batch_pages_and_max_retries_defaults_in_help() -> None:
+    runner = CliRunner()
+    for cmd in (["pipeline", "run", "--help"], ["translate", "gemlatch", "--help"]):
+        res = runner.invoke(cli_mod.cli, cmd)
+        assert res.exit_code == 0
+        assert "--batch-pages" in res.output
+        assert "5" in res.output
+        assert "--max-retries" in res.output
+        assert "3" in res.output

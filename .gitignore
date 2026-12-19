@@ -237,3 +237,12 @@ CLAUDE.md
 # Local GitHub command presets
 .github/commands/
 packaging/maintenance_config.json
+
+# Local CLI / GemLatch / enhancement caches and private artifacts
+.mcp-trash/
+local_plugins/.font_cache/
+config/local_user_enhancements.json
+*.bak_*
+*.zip
+*.lnk
+qt_ui_environment_diagnostic.py

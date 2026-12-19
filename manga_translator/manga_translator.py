@@ -636,6 +636,15 @@ class MangaTranslator:
             logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
             return None
         
+        # Some pages (e.g. special image modes) yield a numpy array as ctx.result.
+        # Convert to PIL Image so save_pil_image can inspect .mode etc.
+        if isinstance(image, np.ndarray):
+            try:
+                image = Image.fromarray(image)
+            except Exception as conv_err:
+                logger.error(f"Failed to convert numpy result to PIL Image: {conv_err}")
+                return False
+        
         try:
             save_pil_image(
                 image,
@@ -665,7 +674,7 @@ class MangaTranslator:
         Returns:
             bool: 是否成功保存
         """
-        if not save_info or not ctx.result:
+        if not save_info or ctx.result is None:
             return False
         
         try:
@@ -4495,7 +4504,7 @@ class MangaTranslator:
                         # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
                         if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
                             ctx = await self._complete_translation_pipeline(ctx, config)
-                        if save_info and ctx.result:
+                        if save_info and ctx.result is not None:
                             try:
                                 # 使用统一的保存和清理方法（包含PSD导出）
                                 self._save_and_cleanup_context(ctx, save_info, config, "BATCH")
