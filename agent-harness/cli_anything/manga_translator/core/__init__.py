@@ -1,4 +1,4 @@
-"""Core modules for the cli-anything-manga-translator harness."""
+"""Core modules for the manga-translator-ui-cli harness."""
 
 from cli_anything.manga_translator.core.project import (
     PROJECT_PROFILES,

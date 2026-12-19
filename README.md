@@ -1,8 +1,8 @@
-# cli-anything-manga-translator
+# manga-translator-ui-cli
 
 > 基于 [hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui)（MTU）深度改造而来的 **Agent-Native 漫画翻译 CLI 套件 + 桌面端零侵入增强版**。
 
-本项目在不破坏上游 MTU 引擎能力的前提下，将其封装为可供 AI Agent（Antigravity、WorkBuddy、Claude Code、Cursor 等）一键驱动的低 Token 命令行工具 `cli-anything-manga-translator`，同时在桌面端 Qt UI 中通过零侵入插件补充了大量高频实战功能。
+本项目在不破坏上游 MTU 引擎能力的前提下，将其封装为可供 AI Agent（Antigravity、WorkBuddy、Claude Code、Cursor 等）一键驱动的低 Token 命令行工具 `manga-translator-ui-cli`，同时在桌面端 Qt UI 中通过零侵入插件补充了大量高频实战功能。
 
 ---
 
@@ -17,7 +17,7 @@
   - `--via api`（**直接复用桌面端 API 配置**）：自动继承桌面端 `.env` + `config/config.json` + 多 Key 故障转移/轮换 + `custom_api_params.json` + RPM 限流（支持 OpenAI/兼容中转站、Gemini、Sakura），同样走三路并发流水线、Compact TSV、多页分批+失败降级逐页与阅后即焚临时术语表；可用 `translate check-api` 脱敏自检；
   - `--via cmd`：对接任意外部脚本 / 本地自定义命令；
   - `--via builtin`：直接调用 `config/config.json` 内置翻译器；
-  - 可用 `cli-anything-manga-translator config cli-show` / `config cli-set via gemlatch|agent` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
+  - 可用 `manga-translator-ui-cli config cli-show` / `config cli-set via gemlatch|agent` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
 - **自定义多页分批 + 遇风控自动降级逐页**：
   - 默认每批合并 **5 页**发送（`--batch-pages 5`，可自定义）；
   - 若某批触发审核/风控、漏行或非致命失败，先保底保存并渲染已成功的页，其余页**自动降级为一页一页单独发送**；
@@ -54,8 +54,8 @@
 ### 1. 安装 CLI
 
 ```powershell
-git clone https://github.com/KeeE-dor/cli-anything-manga-translator.git
-cd cli-anything-manga-translator
+git clone https://github.com/KeeE-dor/manga-translator-ui-cli.git
+cd manga-translator-ui-cli
 
 conda create -n manga-env python=3.12 -y
 conda activate manga-env
@@ -67,28 +67,28 @@ pip install -e ./agent-harness
 
 ```powershell
 # 方式 A：Agent 自翻译模式（无需 GemLatch，GitHub 克隆后默认启用；与 --via gemlatch 互斥）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --self-translate --batch-pages 5 --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --self-translate --batch-pages 5 --inpaint --preset chinese_png
 # Agent 翻译完当前批 TSV 后提交，自动清洗写回 + 立刻修图渲染本批 + 领取下一批：
-cli-anything-manga-translator --json --project "D:\manga\你的漫画目录\manga_translator_work\cli_project.json" translate agent-submit "<translated_batch.tsv>"
+manga-translator-ui-cli --json --project "D:\manga\你的漫画目录\manga_translator_work\cli_project.json" translate agent-submit "<translated_batch.tsv>"
 
 # 方式 B：GemLatch 并发外包模式（每批 5 页、遇风控降级逐页、单页重试 3 次、自动删旧会话/关旧标签页）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
 
 # 方式 C：直连 API 并发模式（100% 复用桌面端 .env / config.json / 多 Key 轮换，先自检再开跑）
-cli-anything-manga-translator --json translate check-api
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via api --inpaint --preset chinese_png
+manga-translator-ui-cli --json translate check-api
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via api --inpaint --preset chinese_png
 
 # 查看或修改本机 CLI 默认配置（config/cli_config.json）
-cli-anything-manga-translator config cli-show
-cli-anything-manga-translator config cli-set via gemlatch   # 或 agent
+manga-translator-ui-cli config cli-show
+manga-translator-ui-cli config cli-set via gemlatch   # 或 agent
 ```
 
 ### 3. 接入 AI Agent（Antigravity / WorkBuddy / Claude Code）
 
-将 `skills/cli-anything-manga-translator/SKILL.md` 复制到对应 Agent 的用户技能目录，重启或新开对话后直接对 Agent 说“帮我翻译 `<漫画目录>`”即可自动调用：
-- Antigravity：`%USERPROFILE%\.gemini\config\skills\cli-anything-manga-translator\SKILL.md`
-- WorkBuddy：`%USERPROFILE%\.workbuddy\skills\cli-anything-manga-translator\SKILL.md`
-- 通用 `.agents`：`%USERPROFILE%\.agents\skills\cli-anything-manga-translator\SKILL.md`
+将 `skills/manga-translator-ui-cli/SKILL.md` 复制到对应 Agent 的用户技能目录，重启或新开对话后直接对 Agent 说“帮我翻译 `<漫画目录>`”即可自动调用：
+- Antigravity：`%USERPROFILE%\.gemini\config\skills\manga-translator-ui-cli\SKILL.md`
+- WorkBuddy：`%USERPROFILE%\.workbuddy\skills\manga-translator-ui-cli\SKILL.md`
+- 通用 `.agents`：`%USERPROFILE%\.agents\skills\manga-translator-ui-cli\SKILL.md`
 
 ### 4. 运行单元测试
 
@@ -100,7 +100,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 81 项单元测试
+- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 81 项单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册

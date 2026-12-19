@@ -1,4 +1,4 @@
-"""Project creation, scanning, profiles, and persistence for cli-anything-manga-translator."""
+"""Project creation, scanning, profiles, and persistence for manga-translator-ui-cli."""
 
 from __future__ import annotations
 

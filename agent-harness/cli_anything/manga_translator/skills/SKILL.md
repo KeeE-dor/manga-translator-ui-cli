@@ -1,9 +1,9 @@
 ---
-name: "cli-anything-manga-translator"
+name: "manga-translator-ui-cli"
 description: "Agent-native CLI harness for manga-translator-ui supporting GPU detection/OCR extraction, ultra-low-token Compact TSV manifests, zero-popup GemLatch translation outsourcing (1-page incremental batching, periodic prompt refresh, semantic [BR] line-breaks, optional multimodal image context, moderation retry/skip), automatic post-translation cleanup, mask-reuse inpainting, and final rendering."
 ---
 
-# cli-anything-manga-translator
+# manga-translator-ui-cli
 
 Agent-native CLI harness wrapping the local `manga-translator-ui` engine (`MangaTranslator`). Each GPU stage runs in an isolated subprocess (freeing VRAM on exit), inherits the repository's `config/config.json` and `local_plugins/custom_enhancements.py`, redirects engine logs to `result/cli_backend_<stage>_<timestamp>.log`, and outputs clean single-line JSON in `--json` mode.
 
@@ -13,16 +13,16 @@ When the user asks to translate a manga folder or book via GemLatch without bloa
 
 ```bash
 # Recommended full route (concurrent by default): page-level Extract <-> GemLatch Translate <-> Inpaint & Render into <dir>/Chinese/
-cli-anything-manga-translator --json pipeline run "<dir>" --via gemlatch --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "<dir>" --via gemlatch --inpaint --preset chinese_png
 
 # Same route with multimodal visual context (attaches resized <=1280px page JPEG per page; OFF by default)
-cli-anything-manga-translator --json pipeline run "<dir>" --via gemlatch --inpaint --preset chinese_png --multimodal
+manga-translator-ui-cli --json pipeline run "<dir>" --via gemlatch --inpaint --preset chinese_png --multimodal
 
 # Force legacy sequential batch mode (full-book extract -> full-book translate -> full-book render)
-cli-anything-manga-translator --json pipeline run "<dir>" --via gemlatch --no-concurrent --batch-regions 1 --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "<dir>" --via gemlatch --no-concurrent --batch-regions 1 --inpaint --preset chinese_png
 
 # Manual typesetting only (stop after inpaint; user opens <dir> in desktop Qt editor)
-cli-anything-manga-translator --json pipeline run "<dir>" --via gemlatch --inpaint --no-render
+manga-translator-ui-cli --json pipeline run "<dir>" --via gemlatch --inpaint --no-render
 ```
 
 Key built-in GemLatch behaviors:
@@ -48,21 +48,21 @@ When GemLatch is unavailable or the user explicitly asks the Agent itself to tra
 
 ```bash
 # 1. Start concurrent 3-way session (launches detached local GPU daemon, extracts ONLY batch 1 and returns immediately while prefetching remaining pages in background)
-cli-anything-manga-translator --json pipeline run "<dir>" --self-translate --batch-pages 5 --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "<dir>" --self-translate --batch-pages 5 --inpaint --preset chinese_png
 # (Equivalent to: --via agent; strictly mutually exclusive with --via gemlatch and GemLatch-only flags; pass --no-concurrent for legacy sync mode or --daemon-idle-timeout <sec> to tune GPU auto-release, default 600s)
 
 # 2. Translate source_tsv_file, then submit -> applies translations, enqueues non-blocking render to GPU daemon, and immediately returns next prefetched batch (final batch drains all renders & shuts down daemon)
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-submit "<translated_batch.tsv>"
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-submit "<translated_batch.tsv>"
 
 # Inspect live 3-way daemon status, resume, or abort (abort also stops GPU daemon)
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-status
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-next
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-abort
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-status
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-next
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-abort
 ```
 
 Global CLI preferences live in `config/cli_config.json` (falling back to `config/cli_config.example.json`):
-- `cli-anything-manga-translator --json config cli-show`
-- `cli-anything-manga-translator --json config cli-set via agent` (or `gemlatch` / `api`)
+- `manga-translator-ui-cli --json config cli-show`
+- `manga-translator-ui-cli --json config cli-set via agent` (or `gemlatch` / `api`)
 
 ## Direct API Mode (`--via api`, Reuses Desktop MTU `.env` & `config/config.json`)
 
@@ -70,10 +70,10 @@ When the user wants to translate via their desktop-configured API (OpenAI / Open
 
 ```bash
 # 1. Inspect resolved desktop API settings (sanitized, never prints keys)
-cli-anything-manga-translator --json translate check-api
+manga-translator-ui-cli --json translate check-api
 
 # 2. Run full 3-way concurrent pipeline via desktop API config
-cli-anything-manga-translator --json pipeline run "<dir>" --via api --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "<dir>" --via api --inpaint --preset chinese_png
 # Optional overrides: --api-provider openai|gemini|sakura --api-model <model> --api-base <url> --multimodal
 ```
 
@@ -81,33 +81,33 @@ cli-anything-manga-translator --json pipeline run "<dir>" --via api --inpaint --
 
 ```bash
 # 1. Create project & run GPU detection + OCR + mask refinement once
-cli-anything-manga-translator --json project new "<dir>" -o "<dir>/manga_translator_work/cli_project.json"
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" extract run
+manga-translator-ui-cli --json project new "<dir>" -o "<dir>/manga_translator_work/cli_project.json"
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" extract run
 
 # 2. Outsource translation via GemLatch (1 page/batch, saves each page immediately, retries moderation 3x then skips)
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate gemlatch \
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" translate gemlatch \
   --batch-regions 1 --prompt-refresh-every 30 --max-retries 3 --prompt-file "<slim_prompt_path>"
 
 # 3. Verify 0 untranslated regions remain (or inspect skipped pages)
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" text export
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" text export
 
 # 4. Fast mask-reuse inpainting + final rendering to <dir>/Chinese/
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" render inpaint
-cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" render run --preset chinese_png
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" render inpaint
+manga-translator-ui-cli --json --project "<dir>/manga_translator_work/cli_project.json" render run --preset chinese_png
 ```
 
 ## Manual / Direct Agent Translation Workflow
 
 ```bash
-cli-anything-manga-translator --json --project ./ch01/manga_translator_work/cli_project.json extract run
-cli-anything-manga-translator --json --project ./ch01/manga_translator_work/cli_project.json text export -o ./ch01/manga_translator_work/raw.tsv
+manga-translator-ui-cli --json --project ./ch01/manga_translator_work/cli_project.json extract run
+manga-translator-ui-cli --json --project ./ch01/manga_translator_work/cli_project.json text export -o ./ch01/manga_translator_work/raw.tsv
 # Translate raw.tsv into translated.tsv using Compact TSV:
 #   #D
 #   D0<TAB>translated duplicate line
 #   #P0
 #   0<TAB>first line[BR]second line
-cli-anything-manga-translator --json --project ./ch01/manga_translator_work/cli_project.json text apply ./translated.tsv
-cli-anything-manga-translator --json --project ./ch01/manga_translator_work/cli_project.json render run --preset chinese_png
+manga-translator-ui-cli --json --project ./ch01/manga_translator_work/cli_project.json text apply ./translated.tsv
+manga-translator-ui-cli --json --project ./ch01/manga_translator_work/cli_project.json render run --preset chinese_png
 ```
 
 ## `--json` Output & GemLatch Exit Codes
@@ -123,7 +123,7 @@ Always pass `--json` for machine-readable single-line JSON output. On failure, t
 Check gateway readiness beforehand with:
 
 ```bash
-cli-anything-manga-translator --json translate check-gemlatch --port 3006
+manga-translator-ui-cli --json translate check-gemlatch --port 3006
 ```
 
 ## Command Groups Cheat Sheet
@@ -147,7 +147,7 @@ cli-anything-manga-translator --json translate check-gemlatch --port 3006
 
 - `MANGA_TRANSLATOR_HOME`: Repository root override (auto-detected via `manga_translator/manga_translator.py`).
 - `MANGA_TRANSLATOR_PYTHON`: Backend Python override (auto-detected via `packaging/python`, `.venv`, active interpreter, or Conda `manga-env`).
-- `GEMLATCH_BIN`: `gemlatch` binary override (auto-configured in the global `cli-anything-manga-translator.cmd` shim on Windows and auto-detected via `PATH`).
+- `GEMLATCH_BIN`: `gemlatch` binary override (auto-configured in the global `manga-translator-ui-cli.cmd` shim on Windows and auto-detected via `PATH`).
 
 ## Safety Rules
 

@@ -628,7 +628,7 @@ class PersistentBackendWorker:
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
 _RUNNER_SCRIPT = r'''# -*- coding: utf-8 -*-
-"""Isolated backend stage runner invoked by cli-anything-manga-translator."""
+"""Isolated backend stage runner invoked by manga-translator-ui-cli."""
 
 import asyncio
 import base64

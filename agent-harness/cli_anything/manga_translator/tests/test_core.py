@@ -1,4 +1,4 @@
-"""Pure synthetic unit tests for cli-anything-manga-translator (no GPU or network)."""
+"""Pure synthetic unit tests for manga-translator-ui-cli (no GPU or network)."""
 
 from __future__ import annotations
 

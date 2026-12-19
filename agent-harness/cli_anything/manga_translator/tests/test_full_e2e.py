@@ -1,4 +1,4 @@
-"""End-to-end tests for cli-anything-manga-translator (synthetic roundtrip, real backend, subprocess)."""
+"""End-to-end tests for manga-translator-ui-cli (synthetic roundtrip, real backend, subprocess)."""
 
 from __future__ import annotations
 
@@ -352,10 +352,10 @@ class TestRealBackendE2E:
 
 
 class TestCLISubprocess:
-    """Invoke cli-anything-manga-translator via subprocess without setting cwd."""
+    """Invoke manga-translator-ui-cli via subprocess without setting cwd."""
 
     def test_cli_help_and_project_text_roundtrip(self, tmp_path: Path) -> None:
-        cli_cmd = _resolve_cli("cli-anything-manga-translator")
+        cli_cmd = _resolve_cli("manga-translator-ui-cli")
         env = _subprocess_env(cli_cmd)
 
         r_help = subprocess.run([*cli_cmd, "--help"], capture_output=True, text=True, encoding="utf-8", env=env, check=False)
@@ -419,7 +419,7 @@ class TestCLISubprocess:
         assert next(iter(json.loads(j0.read_text(encoding="utf-8")).values()))["regions"][0]["translation"] == "测试通过"
 
     def test_cli_dry_run_does_not_persist(self, tmp_path: Path) -> None:
-        cli_cmd = _resolve_cli("cli-anything-manga-translator")
+        cli_cmd = _resolve_cli("manga-translator-ui-cli")
         env = _subprocess_env(cli_cmd)
         ch_dir = tmp_path / "dry_ch"
         _make_synthetic_manga_page(ch_dir / "1.png", "DRY")
@@ -445,7 +445,7 @@ class TestCLISubprocess:
         assert json.loads(proj_file.read_text(encoding="utf-8"))["config_overrides"] == {}
 
     def test_cli_subprocess_real_render(self, tmp_path: Path) -> None:
-        cli_cmd = _resolve_cli("cli-anything-manga-translator")
+        cli_cmd = _resolve_cli("manga-translator-ui-cli")
         env = _subprocess_env(cli_cmd)
         ch_dir = tmp_path / "sub_render"
         p0 = _make_synthetic_manga_page(ch_dir / "page.png", "RENDER ME")

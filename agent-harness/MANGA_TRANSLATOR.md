@@ -1,10 +1,10 @@
 # MANGA_TRANSLATOR.md — Software Harness SOP
 
-This document defines the software-specific Standard Operating Procedure for `cli-anything-manga-translator`. It extends the core CLI-Anything methodology specified in `HARNESS.md` (not duplicated here).
+This document defines the software-specific Standard Operating Procedure for `manga-translator-ui-cli`. It extends the core CLI-Anything methodology specified in `HARNESS.md` (not duplicated here).
 
 ## 1. Architecture Analysis
 
-`cli-anything-manga-translator` wraps the existing `manga-translator-ui` codebase without modifying any Git-tracked source files and without reimplementing detection, OCR, inpainting, or typesetting logic.
+`manga-translator-ui-cli` wraps the existing `manga-translator-ui` codebase without modifying any Git-tracked source files and without reimplementing detection, OCR, inpainting, or typesetting logic.
 
 ### Core Engine Workflows (`MangaTranslator`)
 - **Extract stage (`template=True, save_text=True, save_mask=True`)**: Runs real detection, OCR, textline merging, and mask refinement via `MangaTranslator.translate_batch(...)`. Persists region geometry, source `text`, and base64-encoded refined mask (`mask_raw`, `mask_is_refined=True`) into `manga_translator_work/json/<stem>_translations.json`, and sets `skip_font_scaling=False` so future rendering executes smart layout.
@@ -43,7 +43,7 @@ The backend runner loads `local_plugins.custom_enhancements.install_import_hook(
 | Import Translation and Render | `render run --preset chinese_png` |
 | End-to-end automated pipeline | `pipeline run --via gemlatch\|cmd\|builtin` |
 | Undo / redo project edits | `session undo` / `session redo` / `session history` |
-| Interactive terminal shell | `cli-anything-manga-translator` or `repl` |
+| Interactive terminal shell | `manga-translator-ui-cli` or `repl` |
 
 ## 3. Rendering Gap Assessment
 

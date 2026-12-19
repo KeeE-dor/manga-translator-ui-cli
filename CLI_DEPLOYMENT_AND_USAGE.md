@@ -1,6 +1,6 @@
 # manga-translator-ui 增强版 & CLI-Anything 部署与使用教程
 
-基于 [hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) Fork，新增**零侵入增强插件**（`local_plugins/`）与 **Agent 原生 CLI 工具**（`agent-harness/`，`cli-anything-manga-translator`），支持：
+基于 [hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) Fork，新增**零侵入增强插件**（`local_plugins/`）与 **Agent 原生 CLI 工具**（`agent-harness/`，`manga-translator-ui-cli`），支持：
 
 - **GPU 车道 ⇄ GemLatch 翻译车道页级并发流水线**（常驻单进程 GPU Worker，整本只加载一次模型，不爆显存、提取完第 1 页立刻送翻、翻完一页立刻出图到 `Chinese/`）
 - **自定义每批发送页数**（`--batch-pages`，默认 `5` 页）+ **整批遇风控/失败自动降级为逐页发送**
@@ -25,8 +25,8 @@
 
 ```powershell
 # 1. 克隆仓库（国内建议使用镜像加速）
-git clone https://github.com/KeeE-dor/cli-anything-manga-translator.git
-cd cli-anything-manga-translator
+git clone https://github.com/KeeE-dor/manga-translator-ui-cli.git
+cd manga-translator-ui-cli
 
 # 2. 创建并激活 Conda 环境
 conda create -n manga-env python=3.12 -y
@@ -39,25 +39,25 @@ pip install -r requirements.txt
 copy config\config-example.json config\config.json
 ```
 
-### 2. 安装 CLI 工具（`cli-anything-manga-translator`）
+### 2. 安装 CLI 工具（`manga-translator-ui-cli`）
 
 ```powershell
 # 以 editable 模式安装，后续更新源码无需重装
 pip install -e ./agent-harness
 
 # 确认安装成功
-cli-anything-manga-translator --help
-cli-anything-manga-translator pipeline run --help
+manga-translator-ui-cli --help
+manga-translator-ui-cli pipeline run --help
 ```
 
-> **提示（全局免切环境调用）**：如果希望在任意终端或 WorkBuddy / Antigravity / Claude Code 中直接调用 `cli-anything-manga-translator` 而无需先 `conda activate manga-env`，可以在全局 `PATH` 目录（如 `D:\Anaconda\Scripts\`）创建一个启动脚本 `cli-anything-manga-translator.cmd`：
+> **提示（全局免切环境调用）**：如果希望在任意终端或 WorkBuddy / Antigravity / Claude Code 中直接调用 `manga-translator-ui-cli` 而无需先 `conda activate manga-env`，可以在全局 `PATH` 目录（如 `D:\Anaconda\Scripts\`）创建一个启动脚本 `manga-translator-ui-cli.cmd`：
 >
 > ```bat
 > @echo off
 > set "PYTHONUTF8=1"
 > set "PATH=D:\Anaconda\envs\manga-env;D:\Anaconda\envs\manga-env\Scripts;%PATH%"
 > if not defined GEMLATCH_BIN if exist "D:\gemlatch-workspace\gemlatch\gemlatch.exe" set "GEMLATCH_BIN=D:\gemlatch-workspace\gemlatch\gemlatch.exe"
-> "D:\Anaconda\envs\manga-env\Scripts\cli-anything-manga-translator.exe" %*
+> "D:\Anaconda\envs\manga-env\Scripts\manga-translator-ui-cli.exe" %*
 > ```
 
 ### 3. （可选）启用桌面端零侵入增强插件
@@ -82,7 +82,7 @@ Set-Content -Path $pth -Value $repoRoot -Encoding UTF8
 4. 在 Gemini Web 左侧 `Preferences -> </> Developer Mode` 中添加并保存你的 Custom MCP App（名称例如 `Gemlatch`）。
 5. 验证网关就绪：
    ```powershell
-   cli-anything-manga-translator --json translate check-gemlatch --port 3006
+   manga-translator-ui-cli --json translate check-gemlatch --port 3006
    ```
 
 > **提示**：你也可以完全不装 GemLatch，直接使用 `--via cmd`（对接任意 OpenAI/DeepSeek/Ollama/Sakura 脚本）或 `--via builtin`（使用 `config/config.json` 内置翻译器）。
@@ -93,11 +93,11 @@ Set-Content -Path $pth -Value $repoRoot -Encoding UTF8
 
 | Agent | 目标路径 |
 | --- | --- |
-| Antigravity | `%USERPROFILE%\.gemini\config\skills\cli-anything-manga-translator\SKILL.md` |
-| WorkBuddy | `%USERPROFILE%\.workbuddy\skills\cli-anything-manga-translator\SKILL.md` |
-| 通用 `.agents` | `%USERPROFILE%\.agents\skills\cli-anything-manga-translator\SKILL.md` |
+| Antigravity | `%USERPROFILE%\.gemini\config\skills\manga-translator-ui-cli\SKILL.md` |
+| WorkBuddy | `%USERPROFILE%\.workbuddy\skills\manga-translator-ui-cli\SKILL.md` |
+| 通用 `.agents` | `%USERPROFILE%\.agents\skills\manga-translator-ui-cli\SKILL.md` |
 
-源文件位置：`skills/cli-anything-manga-translator/SKILL.md`
+源文件位置：`skills/manga-translator-ui-cli/SKILL.md`
 
 ---
 
@@ -110,65 +110,65 @@ Set-Content -Path $pth -Value $repoRoot -Encoding UTF8
 ```powershell
 # 默认配置：并发流水线、每批 5 页、遇风控自动降级逐页、单页最多重试 3 次、
 # 重试新开会话重发完整提示词、自动删旧会话和旧标签页、译后清洗、语义 [BR] 断行、纯文本（多模态关闭）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
 ```
 
 #### 常用自定义参数
 
 ```powershell
 # 自定义每批 8 页 + 降级后每页最多重试 2 次 + 指定自定义提示词
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" `
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" `
   --via gemlatch --batch-pages 8 --max-retries 2 `
   --prompt-file "D:\manga-translator-gpu-v3.0\manga-translator-ui\dict\my_prompt.yaml" `
   --inpaint --preset chinese_png
 
 # 开启多模态视觉上下文（把当前页压缩为 <=1280px JPEG 一并发给 Gemini Web，默认关闭）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --multimodal --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --multimodal --inpaint --preset chinese_png
 
 # 只做到提取 + 翻译 + 修图（不渲染成图，方便直接用桌面 Qt 编辑器手动嵌字润色）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --no-render
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --no-render
 
 # 保留 Gemini 聊天记录（不自动删除旧会话与结束会话）
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --no-delete-old-chat --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --no-delete-old-chat --inpaint --preset chinese_png
 
 # 切回旧版全本串行模式
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --no-concurrent --batch-pages 5 --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --no-concurrent --batch-pages 5 --inpaint --preset chinese_png
 ```
 
 ### 2. 使用直连 API / 本地模型（`--via cmd`）或内置翻译器（`--via builtin`）
 
 ```powershell
 # --via cmd：把 Compact TSV 交给外部脚本的 stdin，脚本向 stdout 输出翻译后的 TSV
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via cmd --translate-cmd "python my_api_translator.py" --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via cmd --translate-cmd "python my_api_translator.py" --inpaint --preset chinese_png
 
 # --via builtin：直接调用 config/config.json 里配置的翻译器
-cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via builtin --inpaint --preset chinese_png
+manga-translator-ui-cli --json pipeline run "D:\manga\你的漫画目录" --via builtin --inpaint --preset chinese_png
 ```
 
 ### 3. 分步工作流（适合精细控制或手动改字）
 
 ```powershell
 # 1. 创建项目并运行 GPU 检测 + OCR + 掩膜提取
-cli-anything-manga-translator --json project new "D:\manga\ch01" -o "D:\manga\ch01\manga_translator_work\cli_project.json"
-cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" extract run
+manga-translator-ui-cli --json project new "D:\manga\ch01" -o "D:\manga\ch01\manga_translator_work\cli_project.json"
+manga-translator-ui-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" extract run
 
 # 2. 导出低 Token Compact TSV（默认只导未翻译气泡、跨页 #D 去重、跳过纯标点）
-cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" text export -o "D:\manga\ch01\manga_translator_work\raw.tsv"
+manga-translator-ui-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" text export -o "D:\manga\ch01\manga_translator_work\raw.tsv"
 
 # 3. 翻译后写回 JSON（自动执行 OpenCC 简繁清洗并移除会导致覆盖的 stale originals/*_original.*）
-cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" text apply "D:\manga\ch01\manga_translator_work\translated.tsv"
+manga-translator-ui-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" text apply "D:\manga\ch01\manga_translator_work\translated.tsv"
 
 # 4. 掩膜复用修图与渲染成图
-cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" render inpaint
-cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" render run --preset chinese_png
+manga-translator-ui-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" render inpaint
+manga-translator-ui-cli --json --project "D:\manga\ch01\manga_translator_work\cli_project.json" render run --preset chinese_png
 ```
 
 ### 4. 查看任务进度与日志
 
 ```powershell
 # 方式一：查看整本进度统计（Agent 并发模式可用 translate agent-status 查看后台三路实时状态）
-cli-anything-manga-translator --project "D:\manga\ch01\manga_translator_work\cli_project.json" project status
-cli-anything-manga-translator --project "D:\manga\ch01\manga_translator_work\cli_project.json" translate agent-status
+manga-translator-ui-cli --project "D:\manga\ch01\manga_translator_work\cli_project.json" project status
+manga-translator-ui-cli --project "D:\manga\ch01\manga_translator_work\cli_project.json" translate agent-status
 
 # 方式二：实时滚动查看最新 JSONL 事件日志
 $log = Get-ChildItem ".\result\cli_*.jsonl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1

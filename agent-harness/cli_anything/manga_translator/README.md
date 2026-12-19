@@ -1,4 +1,4 @@
-# cli-anything-manga-translator
+# manga-translator-ui-cli
 
 Agent-native CLI harness for `manga-translator-ui` providing GPU-accelerated extraction, ultra-low-token Compact TSV translation manifests, zero-popup GemLatch outsourcing, mask-reuse inpainting for manual typesetting, and final offscreen Qt rendering — without modifying any Git-tracked engine files.
 
@@ -35,7 +35,7 @@ pip install -e agent-harness
 Verify installation:
 
 ```bash
-cli-anything-manga-translator --help
+manga-translator-ui-cli --help
 ```
 
 ## Global Options
@@ -90,7 +90,7 @@ Return format rules:
 Run extraction, GemLatch batch translation, apply, and mask-reuse inpainting in a single command (stopping before final text rendering):
 
 ```bash
-cli-anything-manga-translator --json pipeline run ./ch01 --via gemlatch --inpaint --no-render
+manga-translator-ui-cli --json pipeline run ./ch01 --via gemlatch --inpaint --no-render
 ```
 
 Then open `./ch01` in the desktop Qt editor to fine-tune fonts, wraps, and brush overlays directly on the cleaned inpainted canvas.
@@ -98,7 +98,7 @@ Then open `./ch01` in the desktop Qt editor to fine-tune fonts, wraps, and brush
 ### 2. GemLatch Outsourcing — Automatic Output to `Chinese/`
 
 ```bash
-cli-anything-manga-translator --json pipeline run ./ch01 --via gemlatch --preset chinese_png
+manga-translator-ui-cli --json pipeline run ./ch01 --via gemlatch --preset chinese_png
 ```
 
 Pass `--output-dir ./out --preset custom_png` to write rendered PNGs to a custom directory instead of `Chinese/`.
@@ -106,7 +106,7 @@ Pass `--output-dir ./out --preset custom_png` to write rendered PNGs to a custom
 ### 3. External Translator Command (`--via cmd`) via stdin/stdout
 
 ```bash
-cli-anything-manga-translator --json pipeline run ./ch01 \
+manga-translator-ui-cli --json pipeline run ./ch01 \
   --via cmd \
   --translate-cmd "python my_tsv_translator.py --target zh" \
   --preset chinese_png
@@ -115,8 +115,8 @@ cli-anything-manga-translator --json pipeline run ./ch01 \
 Or pipe manually using `text export` and `text apply -`:
 
 ```bash
-cli-anything-manga-translator --project ./ch01/manga_translator_work/cli_project.json text export -o raw.tsv
-cat translated.tsv | cli-anything-manga-translator --json --project ./ch01/manga_translator_work/cli_project.json text apply -
+manga-translator-ui-cli --project ./ch01/manga_translator_work/cli_project.json text export -o raw.tsv
+cat translated.tsv | manga-translator-ui-cli --json --project ./ch01/manga_translator_work/cli_project.json text apply -
 ```
 
 ## GemLatch Exit Codes

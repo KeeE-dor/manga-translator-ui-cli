@@ -346,7 +346,7 @@ def _build_batch_descriptor(
         "extract_glossary": bool(state.get("extract_glossary", False)),
         "multimodal_images": multimodal_images,
         "instructions": " ".join(part for part in (lb_hint, glossary_hint) if part),
-        "next_command": f'cli-anything-manga-translator --json {proj_flag}translate agent-submit "{out_hint}"',
+        "next_command": f'manga-translator-ui-cli --json {proj_flag}translate agent-submit "{out_hint}"',
         "log_file": state.get("log_file", ""),
     }
 

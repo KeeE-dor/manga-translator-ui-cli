@@ -1,4 +1,4 @@
-# TEST.md — Test Plan for cli-anything-manga-translator
+# TEST.md — Test Plan for manga-translator-ui-cli
 
 ## Test Inventory Plan
 
@@ -82,7 +82,7 @@
 - Runs real `render` to both an explicit `--output-dir` (`custom_png`) and `<source_dir>/Chinese/` (`chinese_png`), asserting file existence, size > 1000 bytes, PNG magic header (`\x89PNG\r\n\x1a\n`), and exact 800×1000 resolution. Prints produced artifact paths.
 
 ### 3. `TestCLISubprocess` (3 tests)
-- Resolves executable using `_resolve_cli("cli-anything-manga-translator")` (honors `CLI_ANYTHING_FORCE_INSTALLED=1`, logs resolved command path, never passes `cwd` to `subprocess.run`).
+- Resolves executable using `_resolve_cli("manga-translator-ui-cli")` (honors `CLI_ANYTHING_FORCE_INSTALLED=1`, logs resolved command path, never passes `cwd` to `subprocess.run`).
 - Verifies `--help`, `--json project new`, `--json text export` (compact receipt with `-o` and full payload without `-o`), `--json text apply -`, and `--dry-run`.
 - Runs real backend `render run` via subprocess on a synthetic `tmp_path` workspace with a real base64 PNG mask and validates PNG magic bytes and dimensions.
 
@@ -97,7 +97,7 @@
 
 ## Part 2: Test Results
 
-Executed with `CLI_ANYTHING_FORCE_INSTALLED=1` and `QT_QPA_PLATFORM=offscreen` against the installed command `D:\Anaconda\Scripts\cli-anything-manga-translator.CMD` and real local `MangaTranslator` backend (`D:\Anaconda\envs\manga-env\python.exe`):
+Executed with `CLI_ANYTHING_FORCE_INSTALLED=1` and `QT_QPA_PLATFORM=offscreen` against the installed command `D:\Anaconda\Scripts\manga-translator-ui-cli.CMD` and real local `MangaTranslator` backend (`D:\Anaconda\envs\manga-env\python.exe`):
 
 ```text
 ============================= test session starts =============================

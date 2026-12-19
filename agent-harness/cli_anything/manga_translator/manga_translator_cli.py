@@ -1,4 +1,4 @@
-"""Click CLI and interactive REPL for cli-anything-manga-translator."""
+"""Click CLI and interactive REPL for manga-translator-ui-cli."""
 
 from __future__ import annotations
 
@@ -271,7 +271,7 @@ def _resolve_page_json_path(project: dict[str, Any], page_index: int) -> Path:
 @click.option("--json", "json_mode", is_flag=True, help="Emit compact single-line JSON output to stdout.")
 @click.option("--project", "project_path", type=click.Path(dir_okay=False), default=None, help="Path to project JSON file.")
 @click.option("--dry-run", is_flag=True, help="Skip persisting automatic project changes.")
-@click.version_option(version=__version__, prog_name="cli-anything-manga-translator")
+@click.version_option(version=__version__, prog_name="manga-translator-ui-cli")
 @click.pass_context
 def cli(ctx: click.Context, json_mode: bool, project_path: Optional[str], dry_run: bool) -> None:
     """CLI-Anything harness for manga-translator-ui."""
@@ -1667,7 +1667,7 @@ def repl(state: _CliState) -> None:
 
 
 def main() -> None:
-    """Console script entry point for ``cli-anything-manga-translator``."""
+    """Console script entry point for ``manga-translator-ui-cli``."""
     _ensure_utf8_stdio()
     cli(obj=_CliState())
 
