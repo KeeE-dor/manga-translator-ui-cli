@@ -1753,6 +1753,7 @@ def test_agent_self_translate_batch_missing_glossary_and_render(tmp_path: Path) 
         r1 = start_agent_session(
             proj,
             batch_pages=2,
+            concurrent=False,
             inpaint=True,
             no_render=False,
             extract_glossary=True,
@@ -1798,7 +1799,7 @@ def test_agent_self_translate_batch_missing_glossary_and_render(tmp_path: Path) 
 
     # Abort cleanup check
     _write_page_json(p0, [{"text": "テスト", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
-    start_agent_session(proj, batch_pages=1, extract_glossary=False, repo_root=repo_root)
+    start_agent_session(proj, batch_pages=1, concurrent=False, extract_glossary=False, repo_root=repo_root)
     assert get_agent_session_path(proj).is_file()
     ab = abort_agent_session(proj, repo_root=repo_root)
     assert ab["status"] == "aborted"
@@ -1825,3 +1826,251 @@ def test_cli_config_commands(tmp_path: Path) -> None:
         cfg2 = json.loads(r_show2.output)["config"]
         assert cfg2["via"] == "gemlatch"
         assert cfg2["self_translate"] is False
+
+        r_set_idle = runner.invoke(cli_mod.cli, ["--json", "config", "cli-set", "daemon_idle_timeout", "120"])
+        assert r_set_idle.exit_code == 0
+        cfg3 = json.loads(runner.invoke(cli_mod.cli, ["--json", "config", "cli-show"]).output)["config"]
+        assert cfg3["daemon_idle_timeout"] == 120
+
+
+def test_agent_daemon_priority_and_drain(tmp_path: Path) -> None:
+    import time
+    from cli_anything.manga_translator.core.agent_daemon import (
+        AgentDaemonClient,
+        AgentGpuDaemonServer,
+        _DaemonState,
+    )
+
+    ch_dir = tmp_path / "ch_daemon"
+    p0 = _write_dummy_image(ch_dir / "0.png")
+    p1 = _write_dummy_image(ch_dir / "1.png")
+    p2 = _write_dummy_image(ch_dir / "2.png")
+    proj = create_project([str(ch_dir)], profile="default")
+
+    order: list[tuple[str, str]] = []
+    gate = threading.Event()
+
+    class MockWorker:
+        def __enter__(self) -> "MockWorker":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def run_stage(self, stage: str, paths: list[str], **_kw: Any) -> dict[str, Any]:
+            name = Path(paths[0]).name
+            order.append((stage, name))
+            if stage == "extract" and name == "2.png":
+                gate.wait(timeout=1.0)
+            if stage == "render":
+                out = ch_dir / "Chinese" / name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"PNG")
+                return {"ok": True, "items": [{"output_path": str(out)}]}
+            return {"ok": True, "items": []}
+
+    work_dir = ch_dir / "manga_translator_work"
+    state_path = work_dir / "agent_daemon.json"
+    init_data = {
+        "work_dir": str(work_dir),
+        "state_path": str(state_path),
+        "pages": proj["pages"],
+        "prefetch_pages": [],
+        "idle_timeout": 0,
+    }
+    token = "test-token-1234"
+    dstate = _DaemonState(init_data, worker_cls=MockWorker)
+    # Pre-queue prefetch [1] and render [0] while holding consumer lock so urgent [2] wins priority
+    with dstate.cond:
+        dstate.prefetch_extract = [1]
+        dstate.render_queue = [{"pages": [0], "inpaint": False, "no_render": False, "preset": "chinese_png", "output_dir": None, "overwrite": True}]
+        dstate.render_in_flight = 1
+        dstate.current_task = {"stage": "render", "pages": [0]}
+
+    server = AgentGpuDaemonServer(("127.0.0.1", 0), dstate, token)
+    server.start_background_threads()
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_thread.start()
+    try:
+        host, port = server.server_address[0], server.server_address[1]
+        client = AgentDaemonClient(host, port, token)
+        assert client.health()["ok"] is True
+
+        # Wait for urgent [2]
+        w = client.wait_extract([2], timeout_sec=5.0)
+        assert w["ok"] is True and w["extracted"] == [2]
+
+        # Now release held render_in_flight so queued render [0] runs after urgent [2]
+        with dstate.cond:
+            dstate.render_in_flight = 0
+            dstate.current_task = None
+            dstate.cond.notify_all()
+
+        drained = client.drain_and_shutdown(timeout_sec=5.0)
+        assert drained["ok"] is True
+        assert ("extract", "2.png") in order
+        assert len(drained["rendered_paths"]) == 1
+    finally:
+        server.shutdown_cleanly()
+
+
+def test_agent_concurrent_lifecycle_retry_status_and_abort(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.agent_daemon import get_agent_daemon_path
+    from cli_anything.manga_translator.core.agent_translator import (
+        _project_work_dir,
+        abort_agent_session,
+        get_agent_session_path,
+        get_agent_status,
+        start_agent_session,
+        submit_agent_batch,
+    )
+
+    ch_dir = tmp_path / "ch_conc"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    p1 = _write_dummy_image(ch_dir / "2.png")
+    _write_page_json(p0, [{"text": "こんにちは", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    _write_page_json(p1, [{"text": "さようなら", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    enqueued: list[list[int]] = []
+    waited: list[list[int]] = []
+    drained_calls = 0
+
+    class FakeClient:
+        def status(self) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "pid": 99999,
+                "extracted_pages": [0, 1],
+                "rendered_paths": [],
+                "pending_extract": 0,
+                "pending_render": len(enqueued),
+                "failed_extract": {},
+                "failed_render": {},
+                "current_task": None,
+                "idle_seconds": 0.1,
+                "log_file": "",
+                "worker_log_file": "",
+            }
+
+        def wait_extract(self, pages: list[int], timeout_sec: float = 300.0) -> dict[str, Any]:
+            waited.append(list(pages))
+            return {"ok": True, "extracted": list(pages), "failed": {}}
+
+        def enqueue_render(self, pages: list[int], **_kw: Any) -> dict[str, Any]:
+            enqueued.append(list(pages))
+            return {"ok": True, "queued": list(pages)}
+
+        def drain_and_shutdown(self, timeout_sec: float = 3600.0) -> dict[str, Any]:
+            nonlocal drained_calls
+            drained_calls += 1
+            return {"ok": True, "rendered_paths": [str(ch_dir / "Chinese" / "all.png")], "failed_render": {}, "extracted_pages": [0, 1]}
+
+    fake = FakeClient()
+    r1 = start_agent_session(proj, batch_pages=1, concurrent=True, daemon_client=fake)
+    assert r1["status"] == "awaiting_agent_translation"
+    assert r1["pages"] == [0]
+    assert "daemon" in r1
+
+    # Missing-entry retry MUST NOT enqueue render
+    r_miss = submit_agent_batch(proj, "", daemon_client=fake)
+    assert r_miss["status"] == "missing_entries"
+    assert enqueued == []
+
+    # Submit page 0 -> enqueues render [0], advances to page 1
+    r2 = submit_agent_batch(proj, "#P0\n0\t你好", daemon_client=fake)
+    assert r2["status"] == "awaiting_agent_translation"
+    assert r2["pages"] == [1]
+    assert enqueued == [[0]]
+
+    st = get_agent_status(proj, daemon_client=fake)
+    assert st["active_session"] is True
+    assert st["concurrent"] is True
+    assert st["daemon_running"] is True
+
+    # Submit page 1 -> enqueues render [1], drain_and_shutdown, finalized
+    r_done = submit_agent_batch(proj, "#P1\n0\t再见", daemon_client=fake)
+    assert r_done["status"] == "completed"
+    assert drained_calls == 1
+    assert enqueued == [[0], [1]]
+    assert not get_agent_session_path(proj).exists()
+
+    # CLI agent-status when inactive
+    runner = CliRunner()
+    proj_file = tmp_path / "proj.json"
+    save_project(proj, proj_file)
+    r_cli = runner.invoke(cli_mod.cli, ["--json", "--project", str(proj_file), "translate", "agent-status"])
+    assert r_cli.exit_code == 0
+    assert json.loads(r_cli.output)["active_session"] is False
+
+    # Abort cleanup check with daemon state file
+    _write_page_json(p0, [{"text": "テスト", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    start_agent_session(proj, batch_pages=1, concurrent=True, daemon_client=fake)
+    dfile = get_agent_daemon_path(_project_work_dir(proj))
+    dfile.write_text(json.dumps({"pid": 0, "host": "127.0.0.1", "port": 1, "token": "x"}), encoding="utf-8")
+    with patch("cli_anything.manga_translator.core.agent_translator.stop_daemon", side_effect=lambda wd, force=False: dfile.unlink(missing_ok=True)):
+        ab = abort_agent_session(proj)
+        assert ab["status"] == "aborted"
+        assert not dfile.exists()
+
+
+def test_agent_concurrent_false_sync_fallback(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.agent_translator import start_agent_session, submit_agent_batch
+
+    ch_dir = tmp_path / "ch_sync"
+    p0 = _write_dummy_image(ch_dir / "1.png")
+    _write_page_json(p0, [{"text": "テスト", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}])
+    proj = create_project([str(ch_dir)], profile="default")
+
+    with (
+        patch.object(export_mod, "run_inpaint", return_value={"ok": True, "items": []}) as m_inp,
+        patch.object(export_mod, "render", return_value={"ok": True, "items": [{"output_path": str(ch_dir / "Chinese" / "1.png")}]}) as m_rnd,
+    ):
+        r1 = start_agent_session(proj, batch_pages=1, concurrent=False)
+        assert r1["status"] == "awaiting_agent_translation"
+        assert "daemon" not in r1
+        done = submit_agent_batch(proj, "#P0\n0\t测试")
+        assert done["status"] == "completed"
+        assert m_inp.called and m_rnd.called
+
+
+def test_daemon_idle_timeout_shutdown(tmp_path: Path) -> None:
+    import time
+    from cli_anything.manga_translator.core.agent_daemon import (
+        AgentDaemonClient,
+        AgentGpuDaemonServer,
+        _DaemonState,
+    )
+
+    ch_dir = tmp_path / "ch_idle"
+    _write_dummy_image(ch_dir / "0.png")
+    proj = create_project([str(ch_dir)], profile="default")
+    work_dir = ch_dir / "manga_translator_work"
+    state_path = work_dir / "agent_daemon.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text("{}", encoding="utf-8")
+
+    class DummyWorker:
+        def __enter__(self) -> "DummyWorker":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    dstate = _DaemonState(
+        {"work_dir": str(work_dir), "state_path": str(state_path), "pages": proj["pages"], "idle_timeout": 0.4},
+        worker_cls=DummyWorker,
+    )
+    server = AgentGpuDaemonServer(("127.0.0.1", 0), dstate, "idle-tok")
+    server.start_background_threads()
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_thread.start()
+    try:
+        client = AgentDaemonClient(server.server_address[0], server.server_address[1], "idle-tok")
+        assert client.health()["ok"] is True
+        deadline = time.monotonic() + 3.0
+        while state_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not state_path.exists()
+    finally:
+        server.shutdown_cleanly()

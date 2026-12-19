@@ -28,5 +28,6 @@
   "ui_mode": null,
   "gemlatch_bin": null,
   "timeout_sec": 3600,
-  "gemlatch_timeout_sec": 600
+  "gemlatch_timeout_sec": 600,
+  "daemon_idle_timeout": 600
 }

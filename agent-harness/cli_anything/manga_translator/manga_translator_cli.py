@@ -836,6 +836,23 @@ def translate_agent_abort_cmd(state: _CliState, save_glossary: Optional[bool]) -
     _emit(state, res, f"Agent session aborted (saved_glossary={res.get('saved_glossary_path') or 'none'})")
 
 
+@translate.command("agent-status")
+@_PASS_STATE
+@_handle_errors
+def translate_agent_status_cmd(state: _CliState) -> None:
+    """Show Agent self-translation session progress and GPU daemon status."""
+    from cli_anything.manga_translator.core.agent_translator import get_agent_status
+
+    proj = _require_project(state)
+    res = get_agent_status(proj)
+    _emit(
+        state,
+        res,
+        f"Agent status active={res.get('active_session')} daemon_running={res.get('daemon_running')} "
+        f"batch={res.get('current_batch_index', 0)}/{res.get('total_batches', 0)}",
+    )
+
+
 # ---------------------------------------------------------------------------
 # region group
 # ---------------------------------------------------------------------------
@@ -1159,6 +1176,7 @@ def pipeline() -> None:
 @click.option("--save-glossary-name", default=None, help="Target glossary filename when --save-glossary is enabled (defaults to manga folder name).")
 @click.option("--timeout-sec", type=int, default=3600, show_default=True)
 @click.option("--gemlatch-timeout-sec", type=int, default=600, show_default=True)
+@click.option("--daemon-idle-timeout", type=int, default=600, show_default=True, help="Idle seconds before Agent GPU daemon auto-shuts down (0 = disable).")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True)
 @_PASS_STATE
 @_handle_errors
@@ -1197,6 +1215,7 @@ def pipeline_run(
     save_glossary_name: Optional[str],
     timeout_sec: int,
     gemlatch_timeout_sec: int,
+    daemon_idle_timeout: int,
     overwrite: bool,
 ) -> None:
     """Execute the full automated manga translation workflow."""
@@ -1260,6 +1279,7 @@ def pipeline_run(
     save_glossary_name = _pick("save_glossary_name", save_glossary_name)
     timeout_sec = int(_pick("timeout_sec", timeout_sec))
     gemlatch_timeout_sec = int(_pick("gemlatch_timeout_sec", gemlatch_timeout_sec))
+    daemon_idle_timeout = int(_pick("daemon_idle_timeout", daemon_idle_timeout))
     overwrite = bool(_pick("overwrite", overwrite))
 
     proj = _require_or_auto_project(state, inputs)
@@ -1297,6 +1317,7 @@ def pipeline_run(
         concurrent=concurrent,
         timeout_sec=timeout_sec,
         gemlatch_timeout_sec=gemlatch_timeout_sec,
+        daemon_idle_timeout=daemon_idle_timeout,
         overwrite=overwrite,
     )
     stages_keys = list((res.get("stages") or {}).keys())

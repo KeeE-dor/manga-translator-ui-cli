@@ -166,8 +166,9 @@ cli-anything-manga-translator --json --project "D:\manga\ch01\manga_translator_w
 ### 4. 查看任务进度与日志
 
 ```powershell
-# 方式一：查看整本进度统计
+# 方式一：查看整本进度统计（Agent 并发模式可用 translate agent-status 查看后台三路实时状态）
 cli-anything-manga-translator --project "D:\manga\ch01\manga_translator_work\cli_project.json" project status
+cli-anything-manga-translator --project "D:\manga\ch01\manga_translator_work\cli_project.json" translate agent-status
 
 # 方式二：实时滚动查看最新 JSONL 事件日志
 $log = Get-ChildItem ".\result\cli_*.jsonl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -190,7 +191,8 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 | --- | --- | --- |
 | `--via / --mode` | 由 `config/cli_config.json` 决定（GitHub 模板默认 `agent`） | 翻译通道：`agent`（Agent 自翻译）/ `gemlatch` / `cmd` / `builtin` |
 | `--self-translate / --no-self-translate` | 由 `config/cli_config.json` 决定 | 启用 Agent 自翻译模式（与 `--via gemlatch` 及 GemLatch 专属参数严格互斥） |
-| `--concurrent / --no-concurrent` | `concurrent` | 启用页级并发流水线（仅 `gemlatch` 模式） |
+| `--concurrent / --no-concurrent` | `concurrent` | 启用三路并发流水线（`gemlatch` 与 `agent` 均默认开启；`agent` 模式通过本地常驻 GPU 守护进程实现边翻边提边渲染） |
+| `--daemon-idle-timeout` | `600` | `agent` 并发模式下后台 GPU 守护进程空闲自动退出释放显存的秒数（默认 600 秒） |
 | `--batch-pages` | `5` | 每批合并发送的页数；失败/风控时自动降级为逐页发送 |
 | `--max-retries` | `3` | 单页失败/漏行/拒答时的独立重试次数 |
 | `--prompt-file` | `dict/日漫翻译提示词.yaml`（存在时） | 自定义提示词路径（只读，不读取也不写回术语表），传 `""` 可禁用默认提示词 |

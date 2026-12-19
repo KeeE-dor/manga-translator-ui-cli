@@ -42,6 +42,7 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "gemlatch_bin": None,
     "timeout_sec": 3600,
     "gemlatch_timeout_sec": 600,
+    "daemon_idle_timeout": 600,
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(

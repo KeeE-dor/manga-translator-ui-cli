@@ -1269,6 +1269,7 @@ def run_pipeline(
     save_glossary: bool = False,
     save_glossary_name: Optional[str] = None,
     concurrent: bool = True,
+    daemon_idle_timeout: int = 600,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
@@ -1299,6 +1300,8 @@ def run_pipeline(
             extract_glossary=extract_glossary,
             save_glossary=save_glossary,
             save_glossary_name=save_glossary_name,
+            concurrent=concurrent,
+            daemon_idle_timeout=daemon_idle_timeout,
         )
 
     if mode == "gemlatch" and concurrent:

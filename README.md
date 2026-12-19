@@ -12,7 +12,7 @@
 - **GPU 车道 ⇄ 翻译车道并行**：常驻单进程 GPU Worker 整本只加载一次检测/OCR/LaMa 模型，严格单线程独占显存防 OOM；提取完第一批立刻送翻，在等待翻译的空档继续提取后续页，**每翻完一页优先渲染成图到 `<漫画目录>/Chinese/`**。
 - **超低 Token Compact TSV 协议**：软件本地负责 GPU 检测、OCR、掩膜提取、修图与渲染，仅将极简 TSV 文本外包给翻译模型（支持跨页 `#D` 去重、增量译文缓存复用、自动跳过纯标点）。
 - **多通道翻译（含独立全局 CLI 配置文件 `config/cli_config.json`）**：
-  - `--via agent` / `--self-translate`（GitHub 模板 `config/cli_config.example.json` 默认开启）：**无需 GemLatch**，由调用它的 AI Agent 按 `--batch-pages 5` 分批直接翻译并通过 `translate agent-submit` 边翻边渲染出图；
+  - `--via agent` / `--self-translate`（GitHub 模板 `config/cli_config.example.json` 默认开启）：**无需 GemLatch**，同样支持**三路并发流水线**（后台常驻轻量级本地 GPU 守护进程 `AgentGpuDaemon`：`urgent_extract > render > prefetch_extract` 优先级调度、10 分钟空闲自动退出释放显存），提取完第 1 批立刻交由 Agent 翻译，后台持续预提取后续页，每次 `translate agent-submit` 非阻塞入队渲染并秒领下一批，支持 `translate agent-status` 查看实时三路进度；
   - `--via gemlatch`（与 `--self-translate` 严格互斥）：通过 [GemLatch](https://github.com/DicSeek/gemlatch) 外包给 Gemini Web，主 Agent 极低 Token 消耗；
   - `--via cmd`：对接任意外部脚本 / DeepSeek / OpenAI 兼容 API / 本地 Ollama / Sakura 模型；
   - `--via builtin`：直接调用 `config/config.json` 内置翻译器；
@@ -95,7 +95,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 69 项单元测试
+- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 77 项单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册

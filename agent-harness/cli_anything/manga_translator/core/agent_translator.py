@@ -7,6 +7,12 @@ import shutil
 from pathlib import Path
 from typing import Any, Optional
 
+from cli_anything.manga_translator.core.agent_daemon import (
+    connect_daemon,
+    get_agent_daemon_path,
+    start_daemon,
+    stop_daemon,
+)
 from cli_anything.manga_translator.core.gemlatch_translator import (
     _load_semantic_linebreak_config,
     _prepare_batch_attachments,
@@ -103,6 +109,88 @@ def _page_has_json(page: dict[str, Any]) -> bool:
     img_path = str(page.get("image_path") or "")
     json_path = Path(page["json_path"]) if page.get("json_path") else get_work_json_path(img_path)
     return json_path.is_file()
+
+
+def _resolve_daemon_client(project: dict[str, Any], daemon_client: Optional[Any] = None) -> Optional[Any]:
+    if daemon_client is not None:
+        return daemon_client
+    return connect_daemon(_project_work_dir(project))
+
+
+def _safe_daemon_status(client: Optional[Any]) -> Optional[dict[str, Any]]:
+    if client is None:
+        return None
+    try:
+        return client.status()
+    except Exception:
+        return None
+
+
+def _page_has_untranslated_rows(project: dict[str, Any], pidx: int) -> bool:
+    manifest = export_manifest(
+        project,
+        pages_spec=str(pidx),
+        untranslated_only=True,
+        dedup=False,
+        skip_punct=True,
+    )
+    raw_rows = ((manifest.get("entries") or {}).get("pages") or {}).get(str(pidx)) or []
+    return bool(raw_rows)
+
+
+def _find_next_untranslated_batch(
+    project: dict[str, Any],
+    state: dict[str, Any],
+    start_idx: int,
+    *,
+    daemon_client: Optional[Any] = None,
+    timeout_sec: int = 3600,
+) -> tuple[Optional[int], list[int]]:
+    batches: list[list[int]] = state.get("batches") or []
+    completed: list[int] = state.setdefault("completed_pages", [])
+    pages = project.get("pages") or []
+    concurrent = bool(state.get("concurrent", False))
+    client = _resolve_daemon_client(project, daemon_client) if concurrent else None
+
+    for bidx in range(start_idx, len(batches)):
+        batch_pages = list(batches[bidx])
+        if concurrent and client is not None:
+            try:
+                client.wait_extract(batch_pages, timeout_sec=float(timeout_sec))
+            except Exception:
+                missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
+                if missing_extract:
+                    from cli_anything.manga_translator.core.export import run_extract
+
+                    run_extract(
+                        project,
+                        pages_spec=",".join(str(i) for i in missing_extract),
+                        overwrite=bool(state.get("overwrite", True)),
+                        timeout_sec=int(timeout_sec),
+                    )
+        else:
+            missing_extract = [p for p in batch_pages if p < len(pages) and not _page_has_json(pages[p])]
+            if missing_extract:
+                from cli_anything.manga_translator.core.export import run_extract
+
+                run_extract(
+                    project,
+                    pages_spec=",".join(str(i) for i in missing_extract),
+                    overwrite=bool(state.get("overwrite", True)),
+                    timeout_sec=int(timeout_sec),
+                )
+
+        needs_translation: list[int] = []
+        for pidx in batch_pages:
+            if _page_has_untranslated_rows(project, pidx):
+                needs_translation.append(pidx)
+            elif pidx not in completed:
+                completed.append(pidx)
+
+        if needs_translation:
+            return bidx, needs_translation
+
+    return None, []
 
 
 def _seed_cache_from_project(project: dict[str, Any]) -> dict[str, str]:
@@ -341,26 +429,15 @@ def start_agent_session(
     save_glossary: bool = False,
     save_glossary_name: Optional[str] = None,
     repo_root: Optional[Path] = None,
+    concurrent: bool = True,
+    daemon_idle_timeout: int = 600,
+    daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Extract missing pages, initialize a stateful Agent self-translation session, and emit batch 1."""
     from cli_anything.manga_translator.core.export import render, run_extract, run_inpaint
 
     pages = project.get("pages") or []
     selected_indices = parse_pages_spec(pages_spec, len(pages)) if pages_spec else list(range(len(pages)))
-
-    # 1. Extract only pages missing translations.json
-    missing_extract = [pidx for pidx in selected_indices if not _page_has_json(pages[pidx])]
-    if missing_extract:
-        extract_spec = ",".join(str(i) for i in missing_extract)
-        ext_res = run_extract(project, pages_spec=extract_spec, overwrite=overwrite, timeout_sec=timeout_sec)
-        if not ext_res.get("ok"):
-            return {
-                "ok": False,
-                "via": "agent",
-                "self_translate": True,
-                "status": "extract_failed",
-                "extract": ext_res,
-            }
 
     effective_root = repo_root
     if effective_root is None:
@@ -370,7 +447,6 @@ def start_agent_session(
             effective_root = None
 
     resolved_prompt = resolve_default_prompt_file(prompt_file, repo_root=effective_root)
-    # Validate prompt file if explicitly provided
     if prompt_file:
         load_prompt_instructions(prompt_file, repo_root=effective_root)
     cfg_lb_enabled, _cfg_lb_prompt = _load_semantic_linebreak_config(effective_root)
@@ -388,32 +464,122 @@ def start_agent_session(
         extra_flat=project.get("glossary") if isinstance(project.get("glossary"), dict) else None,
     )
 
-    # 2. Identify pages that still need translation vs already translated
-    pages_needing_translation: list[int] = []
-    already_translated_pages: list[int] = []
-    for pidx in selected_indices:
-        manifest = export_manifest(
-            project,
-            pages_spec=str(pidx),
-            untranslated_only=True,
-            dedup=False,
-            skip_punct=True,
-        )
-        raw_rows = ((manifest.get("entries") or {}).get("pages") or {}).get(str(pidx)) or []
-        if raw_rows:
-            pages_needing_translation.append(pidx)
-        else:
-            already_translated_pages.append(pidx)
-
     log_path = create_gemlatch_log_path("cli_agent", repo_root=effective_root)
     pages_per_batch = max(1, int(batch_pages))
+
+    if not concurrent:
+        missing_extract = [pidx for pidx in selected_indices if not _page_has_json(pages[pidx])]
+        if missing_extract:
+            extract_spec = ",".join(str(i) for i in missing_extract)
+            ext_res = run_extract(project, pages_spec=extract_spec, overwrite=overwrite, timeout_sec=timeout_sec)
+            if not ext_res.get("ok"):
+                return {
+                    "ok": False,
+                    "via": "agent",
+                    "self_translate": True,
+                    "status": "extract_failed",
+                    "extract": ext_res,
+                }
+
+        pages_needing_translation: list[int] = []
+        already_translated_pages: list[int] = []
+        for pidx in selected_indices:
+            if _page_has_untranslated_rows(project, pidx):
+                pages_needing_translation.append(pidx)
+            else:
+                already_translated_pages.append(pidx)
+
+        batches = [
+            pages_needing_translation[i : i + pages_per_batch]
+            for i in range(0, len(pages_needing_translation), pages_per_batch)
+        ]
+
+        state: dict[str, Any] = {
+            "version": 1,
+            "concurrent": False,
+            "daemon_idle_timeout": int(daemon_idle_timeout),
+            "target_lang": target_lang,
+            "prompt_file": resolved_prompt,
+            "batch_pages": pages_per_batch,
+            "preset": preset,
+            "output_dir": output_dir,
+            "inpaint": bool(inpaint),
+            "no_render": bool(no_render),
+            "timeout_sec": int(timeout_sec),
+            "overwrite": bool(overwrite),
+            "semantic_linebreak": use_semantic_lb,
+            "multimodal": bool(multimodal),
+            "multimodal_max_size": int(multimodal_max_size),
+            "extract_glossary": use_extract_glossary,
+            "save_glossary": bool(save_glossary),
+            "save_glossary_name": save_glossary_name,
+            "batches": batches,
+            "current_batch_index": 0,
+            "session_glossary_data": sg.export_data(),
+            "translation_cache": _seed_cache_from_project(project),
+            "cache_hits": 0,
+            "extracted_terms_count": 0,
+            "completed_pages": list(already_translated_pages),
+            "rendered_paths": [],
+            "current_expected_regions": [],
+            "current_cached_patch": {},
+            "partial_patch": {},
+            "log_file": str(log_path) if log_path else "",
+        }
+        append_gemlatch_log(
+            log_path,
+            {
+                "event": "agent_session_start",
+                "concurrent": False,
+                "total_pages": len(selected_indices),
+                "batches": len(batches),
+                "batch_pages": pages_per_batch,
+            },
+        )
+        if not batches:
+            if already_translated_pages:
+                spec = ",".join(str(i) for i in already_translated_pages)
+                if inpaint:
+                    run_inpaint(project, pages_spec=spec, overwrite=overwrite, timeout_sec=timeout_sec)
+                if not no_render:
+                    rnd = render(
+                        project,
+                        preset=preset,
+                        output_dir=output_dir,
+                        pages_spec=spec,
+                        overwrite=overwrite,
+                        timeout_sec=timeout_sec,
+                    )
+                    for item in rnd.get("items") or []:
+                        if item.get("output_path"):
+                            state["rendered_paths"].append(item["output_path"])
+            return _finalize_agent_session(project, state, repo_root=effective_root)
+
+        session_path = get_agent_session_path(project)
+        receipt = _build_batch_descriptor(project, state, 0)
+        _save_session(session_path, state)
+        return receipt
+
     batches = [
-        pages_needing_translation[i : i + pages_per_batch]
-        for i in range(0, len(pages_needing_translation), pages_per_batch)
+        selected_indices[i : i + pages_per_batch]
+        for i in range(0, len(selected_indices), pages_per_batch)
     ]
 
-    state: dict[str, Any] = {
+    client = daemon_client
+    if client is None:
+        client = start_daemon(
+            project,
+            selected_indices=selected_indices,
+            idle_timeout=int(daemon_idle_timeout),
+            overwrite=bool(overwrite),
+            timeout_sec=int(timeout_sec),
+            repo_root=effective_root,
+        )
+
+    state = {
         "version": 1,
+        "concurrent": True,
+        "daemon_idle_timeout": int(daemon_idle_timeout),
         "target_lang": target_lang,
         "prompt_file": resolved_prompt,
         "batch_pages": pages_per_batch,
@@ -435,7 +601,7 @@ def start_agent_session(
         "translation_cache": _seed_cache_from_project(project),
         "cache_hits": 0,
         "extracted_terms_count": 0,
-        "completed_pages": list(already_translated_pages),
+        "completed_pages": [],
         "rendered_paths": [],
         "current_expected_regions": [],
         "current_cached_patch": {},
@@ -446,43 +612,57 @@ def start_agent_session(
         log_path,
         {
             "event": "agent_session_start",
+            "concurrent": True,
             "total_pages": len(selected_indices),
             "batches": len(batches),
             "batch_pages": pages_per_batch,
-            "prompt_file": resolved_prompt,
-            "extract_glossary": use_extract_glossary,
-            "save_glossary": bool(save_glossary),
-            "multimodal": bool(multimodal),
+            "daemon_idle_timeout": int(daemon_idle_timeout),
         },
     )
 
-    if not batches:
-        # Everything already translated; optionally render and finalize immediately.
-        if already_translated_pages:
-            spec = ",".join(str(i) for i in already_translated_pages)
-            if inpaint:
-                run_inpaint(project, pages_spec=spec, overwrite=overwrite, timeout_sec=timeout_sec)
-            if not no_render:
-                rnd = render(
-                    project,
-                    preset=preset,
+    found_idx, _needs_pages = _find_next_untranslated_batch(
+        project,
+        state,
+        0,
+        daemon_client=client,
+        timeout_sec=int(timeout_sec),
+    )
+
+    if found_idx is None:
+        already = list(state.get("completed_pages") or [])
+        try:
+            if already and (inpaint or not no_render):
+                client.enqueue_render(
+                    already,
+                    inpaint=bool(inpaint),
+                    no_render=bool(no_render),
+                    preset=str(preset),
                     output_dir=output_dir,
-                    pages_spec=spec,
-                    overwrite=overwrite,
-                    timeout_sec=timeout_sec,
+                    overwrite=bool(overwrite),
                 )
-                for item in rnd.get("items") or []:
-                    if item.get("output_path"):
-                        state["rendered_paths"].append(item["output_path"])
+                drain_res = client.drain_and_shutdown(timeout_sec=float(timeout_sec))
+                for p in drain_res.get("rendered_paths") or []:
+                    if p not in state["rendered_paths"]:
+                        state["rendered_paths"].append(p)
+                if drain_res.get("failed_render"):
+                    state["failed_render"] = drain_res["failed_render"]
+            else:
+                client.shutdown()
+        except Exception:
+            stop_daemon(_project_work_dir(project), force=True)
         return _finalize_agent_session(project, state, repo_root=effective_root)
 
+    state["current_batch_index"] = found_idx
     session_path = get_agent_session_path(project)
-    receipt = _build_batch_descriptor(project, state, 0)
+    receipt = _build_batch_descriptor(project, state, found_idx)
+    daemon_status = _safe_daemon_status(client)
+    if daemon_status is not None:
+        receipt["daemon"] = daemon_status
     _save_session(session_path, state)
     return receipt
 
 
-def get_current_agent_batch(project: dict[str, Any]) -> dict[str, Any]:
+def get_current_agent_batch(project: dict[str, Any], *, daemon_client: Optional[Any] = None) -> dict[str, Any]:
     """Return the active batch descriptor for resuming an Agent self-translation session."""
     session_path, state = _load_session(project)
     idx = int(state.get("current_batch_index") or 0)
@@ -490,8 +670,46 @@ def get_current_agent_batch(project: dict[str, Any]) -> dict[str, Any]:
     if idx >= len(batches):
         return _finalize_agent_session(project, state)
     receipt = _build_batch_descriptor(project, state, idx)
+    if state.get("concurrent"):
+        client = _resolve_daemon_client(project, daemon_client)
+        status = _safe_daemon_status(client)
+        if status is not None:
+            receipt["daemon"] = status
     _save_session(session_path, state)
     return receipt
+
+
+def get_agent_status(project: dict[str, Any], *, daemon_client: Optional[Any] = None) -> dict[str, Any]:
+    """Return Agent session progress combined with live daemon status if running."""
+    session_path = get_agent_session_path(project)
+    has_session = session_path.is_file()
+    state: dict[str, Any] = {}
+    if has_session:
+        try:
+            state = json.loads(session_path.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+
+    client = _resolve_daemon_client(project, daemon_client)
+    daemon_status = _safe_daemon_status(client)
+    daemon_running = daemon_status is not None
+
+    batches = state.get("batches") or []
+    return {
+        "ok": True,
+        "via": "agent",
+        "self_translate": True,
+        "active_session": has_session,
+        "concurrent": bool(state.get("concurrent", False)),
+        "current_batch_index": int(state.get("current_batch_index") or 0) if has_session else 0,
+        "total_batches": len(batches),
+        "completed_pages": list(state.get("completed_pages") or []),
+        "rendered_paths": list(state.get("rendered_paths") or []),
+        "daemon_running": daemon_running,
+        "daemon": daemon_status,
+        "session_file": str(session_path),
+        "daemon_file": str(get_agent_daemon_path(_project_work_dir(project))),
+    }
 
 
 def submit_agent_batch(
@@ -500,8 +718,9 @@ def submit_agent_batch(
     *,
     skip_missing: bool = False,
     repo_root: Optional[Path] = None,
+    daemon_client: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Apply Agent's translated TSV for the current batch, render completed pages, and advance."""
+    """Apply Agent's translated TSV for the current batch, enqueue/render completed pages, and advance."""
     from cli_anything.manga_translator.core.export import render, run_inpaint
 
     session_path, state = _load_session(project)
@@ -512,12 +731,10 @@ def submit_agent_batch(
 
     log_path = Path(state["log_file"]) if state.get("log_file") else None
 
-    # Allow wrapped or raw Compact TSV
     extracted_block = extract_translation_block({"summary": translated_text})
     tsv_body = extracted_block if extracted_block is not None else translated_text
     incoming_patch = parse_patch_text(tsv_body)
 
-    # Merge any newly extracted terms into session glossary
     if state.get("extract_glossary"):
         new_terms = parse_new_terms_block({"summary": translated_text})
         if new_terms:
@@ -534,7 +751,6 @@ def submit_agent_batch(
             state["session_glossary_data"] = sg.export_data()
             state["extracted_terms_count"] = int(state.get("extracted_terms_count") or 0) + added
 
-    # Merge with any partial submissions from previous missing-entry attempts
     combined_pages: dict[int, dict[int, Any]] = {}
     for pkey, rmap in (state.get("partial_patch") or {}).items():
         combined_pages[int(pkey)] = {int(rk): rv for rk, rv in (rmap or {}).items()}
@@ -563,7 +779,6 @@ def submit_agent_batch(
         _save_session(session_path, state)
         return receipt
 
-    # Combine cached hits + submitted translations and apply atomically
     final_patch: dict[str, Any] = {"dedup": {}, "pages": {}}
     for pkey, rmap in (state.get("current_cached_patch") or {}).items():
         final_patch["pages"].setdefault(int(pkey), {}).update({int(rk): rv for rk, rv in (rmap or {}).items()})
@@ -572,7 +787,6 @@ def submit_agent_batch(
 
     apply_receipt = apply_translations(project, final_patch, keep_original_txt=False, postprocess=True)
 
-    # Refresh incremental cache from applied pages
     cache: dict[str, str] = state.setdefault("translation_cache", {})
     batch_pages_list = batches[idx]
     for pidx in batch_pages_list:
@@ -592,29 +806,50 @@ def submit_agent_batch(
             except Exception:
                 pass
 
-    # Immediately inpaint + render this completed batch
     batch_rendered: list[str] = []
     batch_spec = ",".join(str(i) for i in batch_pages_list)
-    if state.get("inpaint"):
-        run_inpaint(
-            project,
-            pages_spec=batch_spec,
-            overwrite=bool(state.get("overwrite", True)),
-            timeout_sec=int(state.get("timeout_sec") or 3600),
-        )
-    if not state.get("no_render"):
-        rnd_res = render(
-            project,
-            preset=str(state.get("preset") or "chinese_png"),
-            output_dir=state.get("output_dir"),
-            pages_spec=batch_spec,
-            overwrite=bool(state.get("overwrite", True)),
-            timeout_sec=int(state.get("timeout_sec") or 3600),
-        )
-        for item in rnd_res.get("items") or []:
-            if item.get("output_path"):
-                batch_rendered.append(item["output_path"])
-                state.setdefault("rendered_paths", []).append(item["output_path"])
+    used_daemon_render = False
+    client: Optional[Any] = None
+
+    if state.get("concurrent"):
+        client = _resolve_daemon_client(project, daemon_client)
+        if client is not None and _safe_daemon_status(client) is not None:
+            try:
+                if state.get("inpaint") or not state.get("no_render"):
+                    client.enqueue_render(
+                        batch_pages_list,
+                        inpaint=bool(state.get("inpaint", True)),
+                        no_render=bool(state.get("no_render", False)),
+                        preset=str(state.get("preset") or "chinese_png"),
+                        output_dir=state.get("output_dir"),
+                        overwrite=bool(state.get("overwrite", True)),
+                    )
+                used_daemon_render = True
+            except Exception:
+                client = None
+                used_daemon_render = False
+
+    if not used_daemon_render:
+        if state.get("inpaint"):
+            run_inpaint(
+                project,
+                pages_spec=batch_spec,
+                overwrite=bool(state.get("overwrite", True)),
+                timeout_sec=int(state.get("timeout_sec") or 3600),
+            )
+        if not state.get("no_render"):
+            rnd_res = render(
+                project,
+                preset=str(state.get("preset") or "chinese_png"),
+                output_dir=state.get("output_dir"),
+                pages_spec=batch_spec,
+                overwrite=bool(state.get("overwrite", True)),
+                timeout_sec=int(state.get("timeout_sec") or 3600),
+            )
+            for item in rnd_res.get("items") or []:
+                if item.get("output_path"):
+                    batch_rendered.append(item["output_path"])
+                    state.setdefault("rendered_paths", []).append(item["output_path"])
 
     for pidx in batch_pages_list:
         if pidx not in state["completed_pages"]:
@@ -628,15 +863,52 @@ def submit_agent_batch(
             "pages": batch_pages_list,
             "regions_updated": apply_receipt.get("regions_updated", 0),
             "rendered": batch_rendered,
+            "queued_to_daemon": used_daemon_render,
         },
     )
 
-    # Reset per-batch scratch and advance
     state["partial_patch"] = {}
     state["current_cached_patch"] = {}
     state["current_expected_regions"] = []
-    state["current_batch_index"] = idx + 1
 
+    if state.get("concurrent"):
+        next_idx, _needs = _find_next_untranslated_batch(
+            project,
+            state,
+            idx + 1,
+            daemon_client=client,
+            timeout_sec=int(state.get("timeout_sec") or 3600),
+        )
+        if next_idx is None:
+            if used_daemon_render and client is not None:
+                try:
+                    drain_res = client.drain_and_shutdown(timeout_sec=float(state.get("timeout_sec") or 3600))
+                    for p in drain_res.get("rendered_paths") or []:
+                        if p not in state.setdefault("rendered_paths", []):
+                            state["rendered_paths"].append(p)
+                        if p not in batch_rendered:
+                            batch_rendered.append(p)
+                    if drain_res.get("failed_render"):
+                        state["failed_render"] = drain_res["failed_render"]
+                except Exception:
+                    pass
+            state["current_batch_index"] = len(batches)
+            final_res = _finalize_agent_session(project, state, repo_root=repo_root)
+            final_res["last_batch_apply"] = apply_receipt
+            final_res["last_batch_rendered"] = batch_rendered
+            return final_res
+
+        state["current_batch_index"] = next_idx
+        next_receipt = _build_batch_descriptor(project, state, next_idx)
+        next_receipt["previous_batch_apply"] = apply_receipt
+        next_receipt["previous_batch_rendered"] = batch_rendered
+        daemon_status = _safe_daemon_status(client)
+        if daemon_status is not None:
+            next_receipt["daemon"] = daemon_status
+        _save_session(session_path, state)
+        return next_receipt
+
+    state["current_batch_index"] = idx + 1
     if idx + 1 >= len(batches):
         final_res = _finalize_agent_session(project, state, repo_root=repo_root)
         final_res["last_batch_apply"] = apply_receipt
@@ -656,8 +928,9 @@ def abort_agent_session(
     save_glossary_override: Optional[bool] = None,
     repo_root: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Abort the active Agent self-translation session and clean up temporary state."""
+    """Abort the active Agent self-translation session, stop daemon, and clean up temporary state."""
     _session_path, state = _load_session(project)
+    stop_daemon(_project_work_dir(project), force=True)
     return _finalize_agent_session(
         project,
         state,

@@ -42,19 +42,20 @@ Notes:
 - For `--via cmd`, pass `--translate-cmd "<command>"` (receives Compact TSV on stdin, outputs translated TSV on stdout).
 - Do not dump large TSV manifests directly into agent stdout when writing to disk: use `text export -o manifest.tsv --json` to get only a short summary receipt (`ok`, `output_file`, `pages`, `total_candidates`, `dedup_count`, `dedup_saved_regions`, `punct_skipped`).
 
-## Agent Self-Translation Mode (Optional, No GemLatch Required — Mutually Exclusive with GemLatch)
+## Agent Self-Translation Mode (3-Way Concurrent by Default, No GemLatch Required — Mutually Exclusive with GemLatch)
 
 When GemLatch is unavailable or the user explicitly asks the Agent itself to translate directly:
 
 ```bash
-# 1. Start stateful batch session (extracts missing pages, emits batch 1 TSV & optional resized page images)
+# 1. Start concurrent 3-way session (launches detached local GPU daemon, extracts ONLY batch 1 and returns immediately while prefetching remaining pages in background)
 cli-anything-manga-translator --json pipeline run "<dir>" --self-translate --batch-pages 5 --inpaint --preset chinese_png
-# (Equivalent to: --via agent; strictly mutually exclusive with --via gemlatch and GemLatch-only flags)
+# (Equivalent to: --via agent; strictly mutually exclusive with --via gemlatch and GemLatch-only flags; pass --no-concurrent for legacy sync mode or --daemon-idle-timeout <sec> to tune GPU auto-release, default 600s)
 
-# 2. Translate source_tsv_file, then submit -> auto-cleans, applies, inpaints & renders this batch, returns next batch
+# 2. Translate source_tsv_file, then submit -> applies translations, enqueues non-blocking render to GPU daemon, and immediately returns next prefetched batch (final batch drains all renders & shuts down daemon)
 cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-submit "<translated_batch.tsv>"
 
-# Resume or abort an active session
+# Inspect live 3-way daemon status, resume, or abort (abort also stops GPU daemon)
+cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-status
 cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-next
 cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_project.json" translate agent-abort
 ```
