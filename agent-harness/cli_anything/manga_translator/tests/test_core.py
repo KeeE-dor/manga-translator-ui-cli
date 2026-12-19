@@ -2456,6 +2456,10 @@ def test_no_static_cache_and_default_system_prompt_hq(tmp_path: Path) -> None:
     )
     assert "TARGET: CHS" in rendered
     assert "{{{target_lang}}}" not in rendered
+    assert "<<<TRANSLATIONS_START>>>" in rendered
+    assert "<<<TRANSLATIONS_END>>>" in rendered
+    assert "{_START_MARKER}" not in rendered
+    assert "{_END_MARKER}" not in rendered
 
     # Static cache is completely disabled: both short and long repeated lines stay in source_tsv
     ch_dir = tmp_path / "no_cache_book"

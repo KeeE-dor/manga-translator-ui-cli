@@ -508,7 +508,7 @@ def _build_task_prompt(
             "2. Preserve the EXACT structure and IDs (#D with D0, D1... and #P<n> with integer region IDs).\n"
             f"3. {lb_input_note}"
             "4. Do NOT skip any ID. Output ONLY translated text (no notes, no original text, and NEVER echo the task JSON).\n"
-            "5. Put the complete translated TSV strictly between `{_START_MARKER}` and `{_END_MARKER}` directly in your final assistant message (inside the required GL_RESULT delimiters if requested). Do NOT call `report_task_done`.\n"
+            f"5. Put the complete translated TSV strictly between `{_START_MARKER}` and `{_END_MARKER}` directly in your final assistant message (inside the required GL_RESULT delimiters if requested). Do NOT call `report_task_done`.\n"
             "COHERENCE RULES:\n"
             "- Read all bubbles on the page together first; when adjacent bubbles form a split sentence (e.g., ending with `を/が/て/から/けど/のに/…`), translate as one natural Chinese sentence and split cleanly back into their original IDs WITHOUT repeating subjects/conjunctions.\n"
             "- Use Japanese first-person pronouns (`俺/僕/私/あたし`) and sentence endings to keep speaker identity, gender tone, and honorifics consistent.\n"
