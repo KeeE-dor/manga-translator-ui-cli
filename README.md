@@ -1,6 +1,8 @@
 # manga-translator-ui-cli
 
 > 基于 [hgmzhn/manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui)（MTU）深度改造而来的 **Agent-Native 漫画翻译 CLI 套件 + 桌面端零侵入增强版**。
+>
+> 当前已同步上游 MTU `main` 至 **`f811b58b`**（2026-12-15）。
 
 本项目在不破坏上游 MTU 引擎能力的前提下，将其封装为可供 AI Agent（Antigravity、WorkBuddy、Claude Code、Cursor 等）一键驱动的低 Token 命令行工具 `manga-translator-ui-cli`，同时在桌面端 Qt UI 中通过零侵入插件补充了大量高频实战功能。
 
@@ -17,7 +19,7 @@
   - `--via api`（**直接复用桌面端 API 配置**）：自动继承桌面端 `.env` + `config/config.json` + 多 Key 故障转移/轮换 + `custom_api_params.json` + RPM 限流（支持 OpenAI/兼容中转站、Gemini、Sakura），同样走三路并发流水线、Compact TSV、多页分批+失败降级逐页与阅后即焚临时术语表；可用 `translate check-api` 脱敏自检；
   - `--via cmd`：对接任意外部脚本 / 本地自定义命令；
   - `--via builtin`：直接调用 `config/config.json` 内置翻译器；
-  - 可用 `manga-translator-ui-cli config cli-show` / `config cli-set via gemlatch|agent` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
+  - 可用 `manga-translator-ui-cli config cli-show` / `config cli-set via gemlatch|agent|api` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
 - **自定义多页分批 + 遇风控自动降级逐页**：
   - 默认每批合并 **5 页**发送（`--batch-pages 5`，可自定义）；
   - 若某批触发审核/风控、漏行或非致命失败，先保底保存并渲染已成功的页，其余页**自动降级为一页一页单独发送**；
@@ -25,7 +27,10 @@
 - **自动清理浏览器旧标签页与旧会话**：每次新开会话以及整本翻译结束时，通过 Chrome/Edge CDP 精准删除本次任务创建的 Gemini 侧边栏会话并关闭旧标签页（`--delete-old-chat`，默认开启），绝不误删个人其他历史对话。
 - **实用细节拉满**：
   - 自动译后清洗（OpenCC 简繁转换 + 去除句末多余句号）；
-  - **纯文本连贯性增强**（全通道通用）：默认采用内置 `dict/system_prompt_hq.yaml`、日漫水平带动态容差阅读重排（修复同行左右气泡倒序，保留原 ID 写回）、多轮/滑动上文回顾（`--context-size`，默认跟随 `config.json` 前 3 页）、跨气泡连句与说话人口吻约束，并关闭静态死缓存（全部台词均在完整语境下现翻）；
+  - **分镜/格子感知阅读顺序**：通过 OpenCV 白边外轮廓识别漫画分镜格，使用递归 **XY-cut** 先按分镜格排 RTL、再在格内按动态横排容差排气泡（保留原 ID 写回，并按分镜跨度自适应格外部气泡归属阈值；无 `cv2` 或未检出多格时自动平滑降级）；
+  - **译后 QA 质检**：流水线收尾自动扫描**空译文**（跳过纯标点源文本）与**残留日文假名**（排除中文人名间隔号 `・` 避免误报，`target_lang=JPN` 自动跳过假名检查），结果写入 `qa_report` 与 JSONL 日志，也可随时用 `manga-translator-ui-cli text qa [--strict]` 单独检查；
+  - **环境自检 `doctor`**：一键排查 Python/Conda、仓库结构、依赖包、PyTorch/CUDA 与显存、CLI/桌面端配置、模型目录、脱敏 API 状态及 GemLatch 连通性；
+  - **纯文本连贯性增强**（全通道通用）：默认采用内置 `dict/system_prompt_hq.yaml`、多轮/滑动上文回顾（`--context-size`，默认跟随 `config.json` 前 3 页）、跨气泡连句与说话人口吻约束，并关闭静态死缓存（全部台词均在完整语境下现翻）；
   - 语义 `[BR]` 智能断行（自动跟随 `config.json` 与 `dict/system_prompt_line_break.yaml`）；
   - 可选多模态视觉上下文（`--multimodal`，默认关闭；开启后附带 ≤1280px 压缩页图）；
   - 全流程实时 JSONL 日志（`result/cli_pipeline_*.jsonl`、`result/cli_gemlatch_*.jsonl`、`result/cli_worker_*.log`）与天然断点续跑。
@@ -46,25 +51,52 @@
 - **扩展本地 OCR 模型**：零侵入挂载 `hayai_ocr_v2_7`（FP16 加速优化）与 `baberu_ocr`；
 - **翻译主页独立术语表控制条**：与提示词解耦的术语表下拉框 + 保存开关 + 文件名输入框。
 
+### 4. 已同步上游 MTU 最新特性（至 `f811b58b`）
+- **全新检测器 `koharu_layout_highres`**：漫画版面实例分割检测、连体气泡凹口切弦与距离分水岭切缝、黑底气泡防外背景串入、倾斜文本旋转框估算、原图像素级字形拟合防切字扩框、基于字形投影估算行/列数适配 AI 断句；
+- **Hayai OCR v2.7 Supernova**：升级 Hayai OCR 并重命名选项为 `hayai_ocr`，新增超大块分片识别、48px 测色优化及空白文本框防无限重试；
+- **修图与稳定性**：逐块修复裁窗收敛到固定画布桶并按文本框合并、切换块尺寸清理 CUDA cuFFT 与分配器缓存；
+- **翻译器与桌面端体验**：保留源语言改为统一按文字体系判定、修复切换提示词偶发卡顿与 `0xC0000005` 闪退、待翻译文件列表支持 `Ctrl+V` 粘贴文件与文件夹。
+
 ---
 
 ## 快速开始
 
 > 完整部署步骤、GemLatch v0.8.0 配置、全部参数速查与排障请查看：**[CLI_DEPLOYMENT_AND_USAGE.md](CLI_DEPLOYMENT_AND_USAGE.md)**
 
-### 1. 安装 CLI
+### 1. 一键安装（推荐，Windows PowerShell）
 
 ```powershell
 git clone https://github.com/KeeE-dor/manga-translator-ui-cli.git
 cd manga-translator-ui-cli
 
-conda create -n manga-env python=3.12 -y
-conda activate manga-env
-pip install -r requirements.txt
-pip install -e ./agent-harness
+# 自动创建/复用 Python 3.12 Conda 环境（无 Conda 自动回退 .venv）、走国内镜像、初始化配置并运行 doctor
+.\install.ps1
+
+# 可选参数示例：
+.\install.ps1 -CudaVersion cpu -UseMirror:$false   # CPU 版，关闭国内镜像
+.\install.ps1 -CliOnly                             # 仅安装轻量 CLI（不含 PyTorch/GPU 后端）
 ```
 
-### 2. 一键翻译漫画（Agent 自翻译 / GemLatch 外包二选一，严格互斥）
+> 手动安装：
+> ```powershell
+> conda create -n manga-env python=3.12 -y
+> conda activate manga-env
+> pip install -r requirements.txt
+> pip install -e ./agent-harness
+> manga-translator-ui-cli doctor
+> ```
+
+### 2. 环境自检与译后 QA
+
+```powershell
+# 一键检查 Python/CUDA、依赖、配置、模型、API 与 GemLatch 状态（支持 --json）
+manga-translator-ui-cli doctor
+
+# 单独检查项目译文中的空译文与残留日文假名（--strict 有问题时返回退出码 2）
+manga-translator-ui-cli --project "D:\manga\你的漫画目录\manga_translator_work\cli_project.json" text qa --strict
+```
+
+### 3. 一键翻译漫画（Agent 自翻译 / GemLatch 外包 / 直连 API）
 
 ```powershell
 # 方式 A：Agent 自翻译模式（无需 GemLatch，GitHub 克隆后默认启用；与 --via gemlatch 互斥）
@@ -84,26 +116,30 @@ manga-translator-ui-cli config cli-show
 manga-translator-ui-cli config cli-set via gemlatch   # 或 agent
 ```
 
-### 3. 接入 AI Agent（Antigravity / WorkBuddy / Claude Code）
+### 4. 接入 AI Agent（Antigravity / WorkBuddy / Claude Code）
 
 将 `skills/manga-translator-ui-cli/SKILL.md` 复制到对应 Agent 的用户技能目录，重启或新开对话后直接对 Agent 说“帮我翻译 `<漫画目录>`”即可自动调用：
 - Antigravity：`%USERPROFILE%\.gemini\config\skills\manga-translator-ui-cli\SKILL.md`
 - WorkBuddy：`%USERPROFILE%\.workbuddy\skills\manga-translator-ui-cli\SKILL.md`
 - 通用 `.agents`：`%USERPROFILE%\.agents\skills\manga-translator-ui-cli\SKILL.md`
 
-### 4. 运行单元测试
+### 5. 运行单元测试（已接入 GitHub Actions CI）
 
 ```powershell
 python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py -v
 ```
 
+每次推送 `agent-harness/`、`local_plugins/`、`install.ps1` 或 CI 配置到 `main` 分支时，[`.github/workflows/cli-ci.yml`](.github/workflows/cli-ci.yml) 会自动在 `windows-latest` / Python 3.12 上运行全套轻量单测与 `doctor` 冒烟校验。
+
 ---
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 95 项单元测试
+- `agent-harness/`：PEP 420 规范的 `manga-translator-ui-cli` CLI 套件及 99 项核心单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
+- `install.ps1`：Windows 一键安装脚本（Conda/venv 自动检测、国内镜像、自检）
+- `.github/workflows/cli-ci.yml`：CLI 轻量单测与冒烟 CI 工作流
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册
 - 其余目录：来自上游 [manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) 的核心检测/OCR/修图/渲染与 Qt 桌面端源码
 

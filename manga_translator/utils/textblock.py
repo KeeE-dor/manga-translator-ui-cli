@@ -3,14 +3,14 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from functools import cached_property
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import py3langid as langid
 from shapely.geometry import MultiPoint, Polygon
 
-from .generic import color_difference, fg_bg_compare
+from .generic import clean_text_for_langid, color_difference, fg_bg_compare
 from .log import get_logger
 from .panel import get_panels_from_array
 
@@ -91,6 +91,44 @@ def _translation_plain_text(value: Any) -> str:
     from ..rendering.rich_text import plain_text_of
 
     return plain_text_of(value)
+
+
+_EXPLICIT_BREAK_SPLIT_RE = re.compile(r'\s*(?:\[BR\]|【BR】|<br\s*/?>|\r?\n)\s*', re.IGNORECASE)
+
+
+def count_explicit_break_segments(text: Any) -> int:
+    """Count non-empty segments split by explicit [BR]/<br>/newline markers."""
+    if not text:
+        return 0
+    plain = text if isinstance(text, str) else _translation_plain_text(text)
+    if not plain:
+        return 0
+    return len([seg for seg in _EXPLICIT_BREAK_SPLIT_RE.split(plain) if seg.strip()])
+
+
+def resolve_effective_region_line_count(region: Any) -> int:
+    """Resolve effective line/column count from lines, estimated_line_count, and block-box [BR] markers."""
+    if region is None:
+        return 1
+    lines = region.get('lines') if isinstance(region, dict) else getattr(region, 'lines', None)
+    line_count = 1
+    if lines is not None:
+        try:
+            line_count = max(int(len(lines)), 1)
+        except TypeError:
+            line_count = 1
+    if line_count <= 1:
+        est = region.get('estimated_line_count') if isinstance(region, dict) else getattr(region, 'estimated_line_count', None)
+        if isinstance(est, (int, float)) and int(est) > line_count:
+            line_count = int(est)
+    if line_count <= 1:
+        is_block = region.get('is_block_box', False) if isinstance(region, dict) else getattr(region, 'is_block_box', False)
+        if is_block:
+            translation = region.get('translation', '') if isinstance(region, dict) else getattr(region, 'translation', '')
+            break_segments = count_explicit_break_segments(translation)
+            if break_segments > line_count:
+                line_count = break_segments
+    return max(1, int(line_count))
 
 
 class TextBlock(object):
@@ -226,6 +264,20 @@ class TextBlock(object):
         self.shadow_strength = shadow_strength
         self.shadow_color = shadow_color
         self.shadow_offset = shadow_offset
+
+        # 整块检测器（如 koharu_layout_highres）附带的版面元数据，支持 JSON 往返持久化
+        self.is_block_box: bool = bool(kwargs.get('is_block_box', False))
+        raw_est_lines = kwargs.get('estimated_line_count')
+        if (
+            isinstance(raw_est_lines, (int, float))
+            and not isinstance(raw_est_lines, bool)
+            and int(raw_est_lines) >= 1
+        ):
+            self.estimated_line_count: Optional[int] = int(raw_est_lines)
+        else:
+            self.estimated_line_count = None
+        raw_detected_dir = _normalize_direction_token(kwargs.get('detected_direction'))
+        self.detected_direction: Optional[str] = raw_detected_dir if raw_detected_dir in ('h', 'v') else None
 
         # 可选：从 JSON 读取的渲染中心（优先于 lines 自动计算中心）
         center_override = kwargs.get('center', None)
@@ -471,6 +523,16 @@ class TextBlock(object):
 
             if not is_redundant_plain_document(self.translation_rich, self.translation):
                 result['translation_rich'] = self.translation_rich
+        if getattr(self, 'is_block_box', False):
+            result['is_block_box'] = True
+            result['estimated_line_count'] = resolve_effective_region_line_count(self)
+        else:
+            est_lines = getattr(self, 'estimated_line_count', None)
+            if isinstance(est_lines, (int, float)) and not isinstance(est_lines, bool) and int(est_lines) >= 1:
+                result['estimated_line_count'] = int(est_lines)
+        detected_dir = _normalize_direction_token(getattr(self, 'detected_direction', None))
+        if detected_dir in ('h', 'v'):
+            result['detected_direction'] = detected_dir
         result.update(render_box_extra)
         return result
 
@@ -538,7 +600,8 @@ class TextBlock(object):
     @property
     def source_lang(self):
         if not self._source_lang:
-            self._source_lang = langid.classify(self.text)[0]
+            cleaned = clean_text_for_langid(self.text)
+            self._source_lang = langid.classify(cleaned or self.text)[0]
         return self._source_lang
 
     def get_translation_for_rendering(self):
@@ -609,6 +672,11 @@ class TextBlock(object):
         if preset in ('h', 'v'):
             return preset
 
+        # 若整块检测器（如 koharu_layout_highres）基于字形投影给出了方向提示，自动模式下优先采用。
+        detected_direction = _normalize_direction_token(getattr(self, 'detected_direction', None))
+        if detected_direction in ('h', 'v'):
+            return detected_direction
+
         # 根据 region 中面积最大的文本框的宽高比判断自动排版方向。
         if len(self.lines) > 0:
             max_area = 0
@@ -640,7 +708,8 @@ class TextBlock(object):
         """Render alignment(/gravity) determined through used language."""
         if self._alignment in ('left', 'center', 'right'):
             return self._alignment
-        if len(self.lines) == 1:
+        effective_line_count = resolve_effective_region_line_count(self)
+        if effective_line_count == 1:
             return 'center'
 
         if self.direction == 'h':
@@ -761,7 +830,8 @@ def sort_regions(
     regions: List[TextBlock],
     right_to_left: bool = True,
     img: np.ndarray = None,
-    force_simple_sort: bool = False
+    force_simple_sort: bool = False,
+    panels: Optional[List[Tuple[float, float, float, float]]] = None,
 ) -> List[TextBlock]:
     
     if not regions:
@@ -772,33 +842,40 @@ def sort_regions(
         return _simple_sort(regions, right_to_left)
 
     # 1. Panel detection + sorting within panels
-    if img is not None:
+    if panels is not None or img is not None:
         from ..utils import get_logger
         logger = get_logger('textblock')
         try:
-            timeout_sec = 60.0
-            executor = ThreadPoolExecutor(max_workers=1)
-            try:
-                future = executor.submit(get_panels_from_array, img, right_to_left, logger)
+            if panels is not None:
+                resolved_panels = [
+                    (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
+                    for p in panels
+                    if len(p) >= 4 and float(p[2]) > float(p[0]) and float(p[3]) > float(p[1])
+                ]
+            else:
+                timeout_sec = 60.0
+                executor = ThreadPoolExecutor(max_workers=1)
                 try:
-                    panels_raw = future.result(timeout=timeout_sec)
-                except FuturesTimeoutError:
-                    future.cancel()
-                    logger.warning(f'Panel detection timeout ({timeout_sec:.0f}s), using simple text sorting')
-                    return _simple_sort(regions, right_to_left)
-            finally:
-                # Do not block current pipeline thread when panel worker is stuck.
-                executor.shutdown(wait=False, cancel_futures=True)
-            # Convert to [x1, y1, x2, y2]
-            panels = [(x, y, x + w, y + h) for x, y, w, h in panels_raw]
+                    future = executor.submit(get_panels_from_array, img, right_to_left, logger)
+                    try:
+                        panels_raw = future.result(timeout=timeout_sec)
+                    except FuturesTimeoutError:
+                        future.cancel()
+                        logger.warning(f'Panel detection timeout ({timeout_sec:.0f}s), using simple text sorting')
+                        return _simple_sort(regions, right_to_left)
+                finally:
+                    # Do not block current pipeline thread when panel worker is stuck.
+                    executor.shutdown(wait=False, cancel_futures=True)
+                # Convert to [x1, y1, x2, y2]
+                resolved_panels = [(x, y, x + w, y + h) for x, y, w, h in panels_raw]
             # Use the customised sorter that keeps vertically stacked panels together.
-            panels = _sort_panels_fill(panels, right_to_left)
+            resolved_panels = _sort_panels_fill(resolved_panels, right_to_left)
 
             # Assign panel_index to each region
             for r in regions:
                 cx, cy = r.center
                 r.panel_index = -1
-                for idx, (x1, y1, x2, y2) in enumerate(panels):
+                for idx, (x1, y1, x2, y2) in enumerate(resolved_panels):
                     if x1 <= cx <= x2 and y1 <= cy <= y2:
                         r.panel_index = idx
                         break
@@ -806,7 +883,7 @@ def sort_regions(
                     # If not inside any panel, find the closest one
                     dists = [
                         ((max(x1-cx, 0, cx-x2))**2 + (max(y1-cy, 0, cy-y2))**2, i)
-                        for i, (x1, y1, x2, y2) in enumerate(panels)
+                        for i, (x1, y1, x2, y2) in enumerate(resolved_panels)
                     ]
                     if dists:
                         r.panel_index = min(dists)[1]
@@ -881,20 +958,34 @@ def sort_regions(
     return sorted_regions
 
 
-def visualize_textblocks(canvas: np.ndarray, blk_list: List[TextBlock], show_panels: bool = False, img_rgb: np.ndarray = None, right_to_left: bool = True):
+def visualize_textblocks(
+    canvas: np.ndarray,
+    blk_list: List[TextBlock],
+    show_panels: bool = False,
+    img_rgb: np.ndarray = None,
+    right_to_left: bool = True,
+    panels: Optional[List[Tuple[float, float, float, float]]] = None,
+):
     lw = max(round(sum(canvas.shape) / 2 * 0.003), 2)  # line width
     
     # Panel detection and drawing
-    panels = None
-    if show_panels and img_rgb is not None:
+    resolved_panels = None
+    if show_panels and (panels is not None or img_rgb is not None):
         try:
-            panels_raw = get_panels_from_array(img_rgb, rtl=right_to_left)
-            panels = [(x, y, x + w, y + h) for x, y, w, h in panels_raw]
+            if panels is not None:
+                resolved_panels = [
+                    (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
+                    for p in panels
+                    if len(p) >= 4 and float(p[2]) > float(p[0]) and float(p[3]) > float(p[1])
+                ]
+            else:
+                panels_raw = get_panels_from_array(img_rgb, rtl=right_to_left)
+                resolved_panels = [(x, y, x + w, y + h) for x, y, w, h in panels_raw]
             # Use the customised sorter that keeps vertically stacked panels together.
-            panels = _sort_panels_fill(panels, right_to_left)
+            resolved_panels = _sort_panels_fill(resolved_panels, right_to_left)
             
             # Draw panel boxes and order
-            for panel_idx, (x1, y1, x2, y2) in enumerate(panels):
+            for panel_idx, (x1, y1, x2, y2) in enumerate(resolved_panels):
                 cv2.rectangle(canvas, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 255), lw)  # Magenta color for panels
                 # Put panel number inside the box with deep blue color for better visibility and aesthetics
                 cv2.putText(canvas, str(panel_idx), (int(x1)+5, int(y1)+60), cv2.FONT_HERSHEY_SIMPLEX, 

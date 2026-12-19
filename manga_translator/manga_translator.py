@@ -6,7 +6,7 @@ import os
 import time
 import traceback
 import unicodedata
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import cv2
 import langcodes
@@ -17,12 +17,13 @@ import regex as re
 import torch
 from PIL import Image, ImageFile
 
-from .config import Colorizer, Config, Inpainter, Renderer, Translator
+from .config import Colorizer, Config, Inpainter, Ocr, Renderer, Translator
 from .server_paths import normalize_server_resource_path
 from .utils import (
     BASE_PATH,
     Context,
     ModelWrapper,
+    Quadrilateral,
     TextBlock,
     build_bubble_mask_from_mangalens_result,
     build_det_rearrange_plan,
@@ -33,11 +34,13 @@ from .utils import (
     is_valuable_text,
     load_image,
     open_pil_image,
+    resolve_effective_region_line_count,
     save_pil_image,
     sort_regions,
     visualize_textblocks,
 )
 from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import match_filter
 
@@ -46,6 +49,13 @@ matplotlib.use('Agg')  # 使用非GUI后端
 from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
 from .colorization import unload as unload_colorization
+from .detection import (
+    detector_skips_yolo_obb,
+    detector_supports_native_bubble_mask,
+    detector_supports_native_panels,
+    take_detector_bubble_mask,
+    take_detector_panels,
+)
 from .detection import dispatch as dispatch_detection
 from .detection import prepare as prepare_detection
 from .detection import unload as unload_detection
@@ -78,9 +88,16 @@ from .translators import (
     unload as unload_translation,
 )
 from .translators.common import (
-    ISO_639_1_TO_KEEP_LANGUAGES,
     ISO_639_1_TO_VALID_LANGUAGES,
-    KEEP_LANGUAGES,
+    KEEP_LANG_SCRIPT_ARABIC,
+    KEEP_LANG_SCRIPT_BOPOMOFO,
+    KEEP_LANG_SCRIPT_CJK_SHARED,
+    KEEP_LANG_SCRIPT_CYRILLIC,
+    KEEP_LANG_SCRIPT_HANGUL,
+    KEEP_LANG_SCRIPT_KANA,
+    KEEP_LANG_SCRIPT_LATIN,
+    KEEP_LANG_SCRIPT_THAI,
+    KEEP_LANGUAGE_SCRIPT_FAMILIES,
 )
 from .upscaling import dispatch as dispatch_upscaling
 from .upscaling import prepare as prepare_upscaling
@@ -111,13 +128,21 @@ def _has_translation_text(value) -> bool:
 ARCHIVE_EXTRACT_IMAGE_DIRNAME = 'original_images'
 ARCHIVE_EXTRACT_META_FILENAME = '.extract_meta.json'
 _KEEP_LANG_NONE_VALUES = {'', 'NONE', 'OFF', 'DISABLED'}
-_DETECTED_KEEP_LANG_CODES = set(KEEP_LANGUAGES.keys())
-_KEEP_LANG_CJK_SHARED = 'CJK_SHARED'
-_KEEP_LANG_SHARED_CJK_TARGETS = frozenset({'CHS', 'CHT', 'JPN'})
-_ENGLISH_KEEP_FILTER_PUNCTUATION = frozenset(
-    ".,!?;:'\"-()[]{}<>/&@#%+*=~_|`$^\\"
-    "…“”‘’–—"
+_KEEP_LANG_SCRIPT_PATTERNS = (
+    (KEEP_LANG_SCRIPT_KANA, re.compile(r'[\p{Hiragana}\p{Katakana}]')),
+    (KEEP_LANG_SCRIPT_HANGUL, re.compile(r'\p{Hangul}')),
+    (KEEP_LANG_SCRIPT_BOPOMOFO, re.compile(r'\p{Bopomofo}')),
+    (KEEP_LANG_SCRIPT_CJK_SHARED, re.compile(r'\p{Han}')),
+    (KEEP_LANG_SCRIPT_CYRILLIC, re.compile(r'\p{Cyrillic}')),
+    (KEEP_LANG_SCRIPT_ARABIC, re.compile(r'\p{Arabic}')),
+    (KEEP_LANG_SCRIPT_THAI, re.compile(r'\p{Thai}')),
+    (KEEP_LANG_SCRIPT_LATIN, re.compile(r'\p{Latin}')),
 )
+# Each CJK/Kana/Hangul/Bopomofo glyph carries roughly a syllable/morpheme (~5
+# alphabetic letters), so scoring all scripts on one weighted scale preserves
+# CJK bubbles with embedded Latin acronyms (e.g. "VIP会员", "BOSS战", "HPが100回復")
+# while keeping long Latin/Cyrillic sentences resilient to a stray OCR glyph.
+_KEEP_LANG_CJK_CHAR_WEIGHT = 5
 
 
 class FileTranslationFailure(Exception):
@@ -161,105 +186,102 @@ def _resolve_archive_output_dir_from_extracted_image(image_path: str, output_fol
     return archive_output_dir
 
 
-def _is_likely_english_text_for_keep_filter(text: str) -> bool:
+def _count_keep_language_scripts(text: str) -> dict[str, int]:
     normalized = unicodedata.normalize('NFKC', str(text or '').strip())
     if not normalized:
-        return False
+        return {}
 
-    has_latin_letter = False
+    counts: dict[str, int] = {}
     for char in normalized:
-        if char.isspace() or char.isdigit():
+        if is_non_linguistic_symbol_char(char) or char == '\u30fc':
             continue
-        if char in _ENGLISH_KEEP_FILTER_PUNCTUATION:
+
+        matched_script = None
+        for script_name, pattern in _KEEP_LANG_SCRIPT_PATTERNS:
+            if pattern.match(char):
+                matched_script = script_name
+                break
+
+        if matched_script is not None:
+            counts[matched_script] = counts.get(matched_script, 0) + 1
             continue
 
         category = unicodedata.category(char)
-        if category.startswith('L') and 'LATIN' in unicodedata.name(char, ''):
-            has_latin_letter = True
+        # Ignore script-neutral combining marks (e.g. NFD Latin accents) and
+        # script-neutral modifier letters (e.g. U+02BC modifier apostrophe).
+        if category in ('Mn', 'Lm'):
             continue
 
-        return False
+        counts['OTHER'] = counts.get('OTHER', 0) + 1
 
-    return has_latin_letter
+    return counts
 
 
-def _normalize_detected_keep_language(lang_code: Optional[str]) -> str:
-    value = str(lang_code or '').strip()
-    if not value:
+def _detect_region_keep_language(text: str, keep_lang: Optional[str] = None) -> str:
+    """Detect a region's Unicode writing-system family for keep_lang filtering.
+
+    The optional ``keep_lang`` argument is retained for API compatibility;
+    detection is deterministic by script family rather than statistical langid.
+    """
+    del keep_lang
+    counts = _count_keep_language_scripts(text)
+    if not counts:
         return 'UNKNOWN'
 
-    upper_value = value.upper()
-    if upper_value in _DETECTED_KEEP_LANG_CODES:
-        return upper_value
+    scores: dict[str, int] = {}
+    kana_count = counts.get(KEEP_LANG_SCRIPT_KANA, 0)
+    hangul_count = counts.get(KEEP_LANG_SCRIPT_HANGUL, 0)
+    bopomofo_count = counts.get(KEEP_LANG_SCRIPT_BOPOMOFO, 0)
+    han_count = counts.get(KEEP_LANG_SCRIPT_CJK_SHARED, 0)
 
-    mapped = ISO_639_1_TO_KEEP_LANGUAGES.get(value.lower())
-    if mapped:
-        return mapped.upper()
+    cjk_marker_count = int(kana_count > 0) + int(hangul_count > 0) + int(bopomofo_count > 0)
+    if cjk_marker_count > 0:
+        if kana_count > 0:
+            scores[KEEP_LANG_SCRIPT_KANA] = (
+                kana_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+        if hangul_count > 0:
+            scores[KEEP_LANG_SCRIPT_HANGUL] = (
+                hangul_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+        if bopomofo_count > 0:
+            scores[KEEP_LANG_SCRIPT_BOPOMOFO] = (
+                bopomofo_count + (han_count if cjk_marker_count == 1 else 0)
+            ) * _KEEP_LANG_CJK_CHAR_WEIGHT
+    elif han_count > 0:
+        scores[KEEP_LANG_SCRIPT_CJK_SHARED] = han_count * _KEEP_LANG_CJK_CHAR_WEIGHT
 
-    return 'UNKNOWN'
+    for script_name in (
+        KEEP_LANG_SCRIPT_CYRILLIC,
+        KEEP_LANG_SCRIPT_ARABIC,
+        KEEP_LANG_SCRIPT_THAI,
+        KEEP_LANG_SCRIPT_LATIN,
+    ):
+        script_count = counts.get(script_name, 0)
+        if script_count > 0:
+            scores[script_name] = script_count
 
+    other_count = counts.get('OTHER', 0)
+    if other_count > 0:
+        scores['UNKNOWN'] = other_count
 
-def _normalize_keep_filter_script_candidate(text: str) -> str:
-    normalized = unicodedata.normalize('NFKC', str(text or '').strip())
-    if not normalized:
-        return ''
-
-    normalized = re.sub(r'^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$', '', normalized)
-    return normalized
-
-
-def _detect_script_based_keep_language(text: str) -> Optional[str]:
-    candidate = _normalize_keep_filter_script_candidate(text)
-    if not candidate:
-        return None
-
-    meaningful_chars = []
-    for char in candidate:
-        category = unicodedata.category(char)
-        if char.isspace() or char.isdigit() or category.startswith(('P', 'S')):
-            continue
-        meaningful_chars.append(char)
-
-    if not meaningful_chars:
-        return None
-
-    meaningful_text = ''.join(meaningful_chars)
-    if re.search(r'[\p{Hiragana}\p{Katakana}]', meaningful_text):
-        return 'JPN'
-    if re.search(r'\p{Hangul}', meaningful_text):
-        return 'KOR'
-    if re.fullmatch(r'\p{Han}+', meaningful_text):
-        return _KEEP_LANG_CJK_SHARED
-
-    return None
-
-
-def _detect_region_keep_language(text: str) -> str:
-    text = str(text or '').strip()
-    if not text:
+    if not scores:
         return 'UNKNOWN'
 
-    if _is_likely_english_text_for_keep_filter(text):
-        return 'ENG'
-
-    detected_by_script = _detect_script_based_keep_language(text)
-    if detected_by_script:
-        return detected_by_script
-
-    try:
-        detected_lang, _ = langid.classify(text)
-    except Exception:
-        return 'UNKNOWN'
-
-    return _normalize_detected_keep_language(detected_lang)
+    return max(scores.items(), key=lambda item: item[1])[0]
 
 
 def _keep_language_matches(detected_lang: str, keep_lang: str) -> bool:
-    if detected_lang == keep_lang:
+    detected = str(detected_lang or '').strip().upper()
+    target = str(keep_lang or '').strip().upper()
+    if not detected or detected == 'UNKNOWN' or not target:
+        return False
+    if detected == target:
         return True
-    if keep_lang in {'CHS', 'CHT'} and detected_lang in {'CHS', 'CHT'}:
+    if target in {'CHS', 'CHT'} and detected in {'CHS', 'CHT'}:
         return True
-    if detected_lang == _KEEP_LANG_CJK_SHARED and keep_lang in _KEEP_LANG_SHARED_CJK_TARGETS:
+    allowed_families = KEEP_LANGUAGE_SCRIPT_FAMILIES.get(target)
+    if allowed_families and detected in allowed_families:
         return True
     return False
 
@@ -312,6 +334,48 @@ def _parse_skip_font_scaling_flag(value, default: bool = True) -> bool:
         return default
     return bool(value)
 
+
+def _should_use_per_block_canvas_buckets(device: Optional[str]) -> bool:
+    """仅在 ROCm（AMD GPU）下默认启用逐块固定画布桶，避免 MIOpen 逐块重编译算子。
+
+    CUDA/MPS/CPU 动态尺寸开销低，默认保持自然正方形以避免无谓补边算力与多倍镜像。
+    可通过环境变量 MANGA_INPAINT_CANVAS_BUCKETS=1/0 显式覆写。
+    """
+    env = os.environ.get("MANGA_INPAINT_CANVAS_BUCKETS", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return (
+        isinstance(device, str)
+        and device.startswith("cuda")
+        and bool(getattr(torch.version, "hip", None))
+    )
+
+
+def _clear_cuda_per_block_caches(device: Optional[Any]) -> None:
+    """在非 ROCm 的 NVIDIA CUDA 逐块修复变尺寸或收尾时清理 cuFFT 计划与显存碎片。"""
+    device_str = str(device) if device is not None else ""
+    if (
+        not device_str.startswith("cuda")
+        or bool(getattr(torch.version, "hip", None))
+        or not torch.cuda.is_available()
+    ):
+        return
+    try:
+        dev = torch.device(device_str)
+        device_index = dev.index if dev.index is not None else torch.cuda.current_device()
+        cufft_cache = getattr(torch.backends.cuda, "cufft_plan_cache", None)
+        if cufft_cache is not None:
+            try:
+                cufft_cache[device_index].clear()
+            except Exception:
+                cufft_cache.clear()
+        with torch.cuda.device(device_index):
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
 class MangaTranslator:
     verbose: bool
     ignore_errors: bool
@@ -326,6 +390,7 @@ class MangaTranslator:
     _CONTEXT_INTERMEDIATE_FIELDS = (
         'img_rgb',
         'bubble_mask',
+        'detected_panels',
         'img_colorized',
         'upscaled',
         'img_inpainted',
@@ -1896,7 +1961,6 @@ class MangaTranslator:
         # ✅ 检查停止标志
         await asyncio.sleep(0)
         self._check_cancelled()
-        self._prime_bubble_detection_cache(config, ctx)
         
         current_time = time.time()
         self._model_usage_timestamps[("detection", config.detector.detector)] = current_time
@@ -1928,6 +1992,26 @@ class MangaTranslator:
             self.save_text
         )
 
+        # 若当前检测器原生提供高质量气泡掩码/分镜框（如 koharu_layout_highres），
+        # 跳过检测前的 MangaLens 预热，直接在单次检测推理中同步复用气泡掩码与分镜框。
+        ctx.detected_panels = None
+        detector_provides_bubble_mask = (
+            not should_use_imported_labels_only
+            and detector_supports_native_bubble_mask(config.detector.detector)
+        )
+        want_native_bubble_mask = (
+            detector_provides_bubble_mask
+            and ctx.bubble_mask is None
+            and self._should_prime_bubble_cache(config)
+        )
+        want_native_panels = (
+            not should_use_imported_labels_only
+            and detector_supports_native_panels(config.detector.detector)
+            and not bool(getattr(config, 'force_simple_sort', False))
+        )
+        if not detector_provides_bubble_mask:
+            self._prime_bubble_detection_cache(config, ctx)
+
         if should_use_imported_labels_only:
             logger.info(
                 "Import YOLO labels enabled in template mode: skip detector boxes and use imported labels directly"
@@ -1937,6 +2021,12 @@ class MangaTranslator:
         else:
             use_yolo_obb = config.detector.use_yolo_obb
             if self.load_text:
+                use_yolo_obb = False
+            elif use_yolo_obb and detector_skips_yolo_obb(config.detector.detector):
+                logger.info(
+                    f"Detector '{config.detector.detector.value}' provides native layout/SFX detection; "
+                    "skipping YOLO OBB auxiliary detection."
+                )
                 use_yolo_obb = False
             result = await dispatch_detection(
                 config.detector.detector,
@@ -1956,7 +2046,33 @@ class MangaTranslator:
                 use_sfx_filter=bool(getattr(config.detector, 'use_sfx_filter', False)),
                 sfx_filter_include_bubble_text=bool(getattr(config.detector, 'sfx_filter_include_bubble_text', False)),
                 bubble_mask=ctx.bubble_mask,
+                want_bubble_mask=want_native_bubble_mask,
+                want_panels=want_native_panels,
             )
+
+            if want_native_bubble_mask and ctx.bubble_mask is None:
+                native_bubble_mask = take_detector_bubble_mask(config.detector.detector)
+                if (
+                    native_bubble_mask is not None
+                    and getattr(ctx, 'img_rgb', None) is not None
+                    and native_bubble_mask.shape[:2] == ctx.img_rgb.shape[:2]
+                ):
+                    ctx.bubble_mask = native_bubble_mask
+                    logger.info(
+                        f"Bubble mask reused from detector '{config.detector.detector.value}' "
+                        f"(skipped MangaLens, nonzero={int(np.count_nonzero(native_bubble_mask))})"
+                    )
+                else:
+                    self._prime_bubble_detection_cache(config, ctx)
+
+            if want_native_panels:
+                native_panels = take_detector_panels(config.detector.detector)
+                if native_panels is not None:
+                    ctx.detected_panels = native_panels
+                    logger.info(
+                        f"Panel boxes reused from detector '{config.detector.detector.value}' "
+                        f"(skipped Kumiko, panels={len(native_panels)})"
+                    )
         
             # 处理bbox调试图（如果检测器返回了）
             if self.verbose and result and len(result) == 3 and result[2] is not None:
@@ -1996,8 +2112,8 @@ class MangaTranslator:
                 # 兼容单张图的情况（包括混合检测调试图）
                 elif isinstance(third_elem, np.ndarray) and len(third_elem.shape) == 3:
                     try:
-                        # 如果启用了YOLO辅助检测，优先保存为混合检测调试图
-                        if config.detector.use_yolo_obb:
+                        # 如果实际启用了YOLO辅助检测，优先保存为混合检测调试图
+                        if use_yolo_obb:
                             # 保存混合检测调试图
                             hybrid_debug_path = self._result_path('hybrid_detection_boxes.png')
                             imwrite_unicode(hybrid_debug_path, cv2.cvtColor(third_elem, cv2.COLOR_RGB2BGR), logger)
@@ -2101,6 +2217,7 @@ class MangaTranslator:
                 bool(getattr(inpainter_cfg, 'solid_fill_pure_bubbles', False)),
                 (
                     bool(getattr(detector_cfg, 'use_yolo_obb', False))
+                    and not detector_skips_yolo_obb(getattr(detector_cfg, 'detector', None))
                     and bool(getattr(detector_cfg, 'use_sfx_filter', False))
                     and not bool(getattr(detector_cfg, 'sfx_filter_include_bubble_text', False))
                     and not self.load_text
@@ -2614,6 +2731,177 @@ class MangaTranslator:
 
         return filtered_textlines
 
+    _BLOCK_LEVEL_OCR_ENGINES = {
+        Ocr.mocr,
+        Ocr.paddleocr_vl,
+        Ocr.hayai_ocr,
+        Ocr.openai_ocr,
+        Ocr.gemini_ocr,
+        'mocr',
+        'paddleocr_vl',
+        'hayai_ocr',
+        'hayai_ocr_v2',
+        'openai_ocr',
+        'gemini_ocr',
+    }
+
+    @classmethod
+    def _is_single_line_ocr_engine(cls, ocr_engine) -> bool:
+        ocr_val = ocr_engine.value if hasattr(ocr_engine, 'value') else ocr_engine
+        return ocr_engine not in cls._BLOCK_LEVEL_OCR_ENGINES and ocr_val not in cls._BLOCK_LEVEL_OCR_ENGINES
+
+    @staticmethod
+    def _join_subline_texts(parts: List[str]) -> str:
+        def _is_tight_join_char(ch: str) -> bool:
+            return (
+                '\u2010' <= ch <= '\u204f'
+                or '\u3000' <= ch <= '\u9fff'
+                or '\uff00' <= ch <= '\uffef'
+            )
+
+        joined = ''
+        for raw in parts:
+            part = (raw or '').strip()
+            if not part:
+                continue
+            if not joined:
+                joined = part
+                continue
+            if _is_tight_join_char(joined[-1]) or _is_tight_join_char(part[0]) or part[0] in '!?.,:;)]}':
+                joined += part
+            else:
+                joined += ' ' + part
+        return joined
+
+    async def _dispatch_ocr_with_block_split(
+        self,
+        ocr_engine,
+        image: np.ndarray,
+        input_textlines: List[Quadrilateral],
+        ocr_config,
+        runtime_config: Config,
+        bubble_mask: Optional[np.ndarray],
+    ) -> List[Quadrilateral]:
+        """当整块检测器（如 koharu_layout_highres）附带了按字形投影切出的 sub_textlines，
+        且当前 OCR 为 48px/32px/paddleocr 等单行模型时，先拆成单行识别再按原块重组，
+        使单行 OCR 无需重新 merge 也能准确识别多列气泡；块级 OCR 及其他检测器零改动直通。
+        """
+        if not input_textlines or not self._is_single_line_ocr_engine(ocr_engine):
+            return await dispatch_ocr(
+                ocr_engine,
+                image,
+                input_textlines,
+                ocr_config,
+                self.device,
+                self.verbose,
+                runtime_config=runtime_config,
+                bubble_mask=bubble_mask,
+                cancel_check=self._cancel_check_callback,
+            )
+
+        has_splittable = any(
+            len(getattr(tl, 'sub_textlines', None) or []) >= 2 for tl in input_textlines
+        )
+        if not has_splittable:
+            return await dispatch_ocr(
+                ocr_engine,
+                image,
+                input_textlines,
+                ocr_config,
+                self.device,
+                self.verbose,
+                runtime_config=runtime_config,
+                bubble_mask=bubble_mask,
+                cancel_check=self._cancel_check_callback,
+            )
+
+        flat_lines: List[Quadrilateral] = []
+        split_parent_indices: set = set()
+        for p_idx, tl in enumerate(input_textlines):
+            subs = getattr(tl, 'sub_textlines', None) or []
+            if len(subs) >= 2:
+                split_parent_indices.add(p_idx)
+                for s_idx, sq in enumerate(subs):
+                    # 拷贝子框避免混合 OCR 或二次调用相互污染状态
+                    sq_copy = Quadrilateral(sq.pts.copy(), '', float(sq.prob))
+                    sq_copy.font_size = float(getattr(sq, 'font_size', tl.font_size))
+                    sq_copy.direction = getattr(sq, 'direction', tl.direction)
+                    sq_copy.assigned_direction = getattr(sq, 'assigned_direction', tl.assigned_direction)
+                    sq_copy._block_split_parent_idx = p_idx
+                    sq_copy._block_split_sub_idx = s_idx
+                    flat_lines.append(sq_copy)
+            else:
+                tl._block_split_parent_idx = p_idx
+                tl._block_split_sub_idx = 0
+                flat_lines.append(tl)
+
+        logger.info(
+            f"Single-line OCR '{ocr_engine.value if hasattr(ocr_engine, 'value') else ocr_engine}' "
+            f"with block boxes: expanded {len(input_textlines)} blocks -> {len(flat_lines)} projected lines"
+        )
+
+        raw_results = await dispatch_ocr(
+            ocr_engine,
+            image,
+            flat_lines,
+            ocr_config,
+            self.device,
+            self.verbose,
+            runtime_config=runtime_config,
+            bubble_mask=bubble_mask,
+            cancel_check=self._cancel_check_callback,
+        )
+
+        grouped: dict[int, List[Tuple[int, Quadrilateral]]] = {}
+        for res_tl in raw_results:
+            p_idx = getattr(res_tl, '_block_split_parent_idx', None)
+            s_idx = int(getattr(res_tl, '_block_split_sub_idx', 0))
+            if hasattr(res_tl, '_block_split_parent_idx'):
+                delattr(res_tl, '_block_split_parent_idx')
+            if hasattr(res_tl, '_block_split_sub_idx'):
+                delattr(res_tl, '_block_split_sub_idx')
+            if p_idx is not None:
+                grouped.setdefault(int(p_idx), []).append((s_idx, res_tl))
+
+        # 清理可能被 ignore_bubble 跳过而未出现在 raw_results 中的临时标记
+        for tl in input_textlines:
+            if hasattr(tl, '_block_split_parent_idx'):
+                delattr(tl, '_block_split_parent_idx')
+            if hasattr(tl, '_block_split_sub_idx'):
+                delattr(tl, '_block_split_sub_idx')
+
+        reassembled: List[Quadrilateral] = []
+        for p_idx, parent_tl in enumerate(input_textlines):
+            entries = grouped.get(p_idx)
+            if not entries:
+                continue
+            if p_idx not in split_parent_indices:
+                reassembled.append(entries[0][1])
+                continue
+
+            entries.sort(key=lambda pair: pair[0])
+            sub_results = [pair[1] for pair in entries]
+            non_empty = [s for s in sub_results if (getattr(s, 'text', '') or '').strip()]
+            if non_empty:
+                parent_tl.text = self._join_subline_texts([s.text for s in non_empty])
+                weights = [max(1.0, float(getattr(s, 'area', 1.0))) for s in non_empty]
+                w_sum = sum(weights)
+                parent_tl.prob = float(sum(float(getattr(s, 'prob', 0.0)) * w for s, w in zip(non_empty, weights)) / w_sum)
+                parent_tl.fg_r = int(round(sum(int(getattr(s, 'fg_r', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.fg_g = int(round(sum(int(getattr(s, 'fg_g', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.fg_b = int(round(sum(int(getattr(s, 'fg_b', 0)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_r = int(round(sum(int(getattr(s, 'bg_r', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_g = int(round(sum(int(getattr(s, 'bg_g', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                parent_tl.bg_b = int(round(sum(int(getattr(s, 'bg_b', 255)) * w for s, w in zip(non_empty, weights)) / w_sum))
+                prev_est = int(getattr(parent_tl, 'estimated_line_count', 1) or 1)
+                parent_tl.estimated_line_count = max(prev_est, len(non_empty))
+            else:
+                parent_tl.text = ''
+                parent_tl.prob = max((float(getattr(s, 'prob', 0.0)) for s in sub_results), default=0.0)
+            reassembled.append(parent_tl)
+
+        return reassembled
+
     async def _run_ocr(self, config: Config, ctx: Context):
         # ✅ 检查停止标志
         await asyncio.sleep(0)
@@ -2650,19 +2938,18 @@ class MangaTranslator:
             primary_ocr_engine = config.ocr.ocr
             ocr_name = primary_ocr_engine.value if hasattr(primary_ocr_engine, 'value') else primary_ocr_engine
             logger.info(f"Running primary OCR with: {ocr_name}")
-            textlines = await dispatch_ocr(
+            textlines = await self._dispatch_ocr_with_block_split(
                 primary_ocr_engine,
                 ctx.img_rgb,
                 ctx.textlines,
                 config.ocr,
-                self.device,
-                self.verbose,
-                runtime_config=config,
-                bubble_mask=ctx.bubble_mask,
+                config,
+                ctx.bubble_mask,
             )
 
             # --- BEGIN: HYBRID OCR LOGIC ---
             if config.ocr.use_hybrid_ocr:
+                self._check_cancelled()
                 # Identify textlines that failed recognition or have low confidence
                 # 判断失败条件：文本为空 或 置信度低于阈值
                 failed_indices = [
@@ -2681,15 +2968,13 @@ class MangaTranslator:
                     
                     secondary_ocr_name = secondary_ocr_engine.value if hasattr(secondary_ocr_engine, 'value') else secondary_ocr_engine
                     logger.info(f"Running secondary OCR with: {secondary_ocr_name}")
-                    secondary_results = await dispatch_ocr(
+                    secondary_results = await self._dispatch_ocr_with_block_split(
                         secondary_ocr_engine,
                         ctx.img_rgb,
                         failed_textlines,
                         secondary_config,
-                        self.device,
-                        self.verbose,
-                        runtime_config=config,
-                        bubble_mask=ctx.bubble_mask,
+                        config,
+                        ctx.bubble_mask,
                     )
                     
                     # Merge the results back into the original list
@@ -2727,10 +3012,14 @@ class MangaTranslator:
             filtered_textlines = []  
             for txtln in ctx.textlines:  
                 try:  
-                    detected_lang, confidence = langid.classify(txtln.text)
-                    source_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
-                    if source_language != 'UNKNOWN':
-                        source_language = source_language.upper()
+                    cleaned_txt = clean_text_for_langid(txtln.text)
+                    if cleaned_txt:
+                        detected_lang, confidence = langid.classify(cleaned_txt)
+                        source_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
+                        if source_language != 'UNKNOWN':
+                            source_language = source_language.upper()
+                    else:
+                        source_language = 'UNKNOWN'
                 except Exception:  
                     source_language = 'UNKNOWN'  
     
@@ -2941,7 +3230,7 @@ class MangaTranslator:
             region.text = stripped_text.strip()
 
             if keep_lang_enabled and region.text:
-                detected_keep_lang = _detect_region_keep_language(region.text)
+                detected_keep_lang = _detect_region_keep_language(region.text, keep_lang=keep_lang)
                 if not _keep_language_matches(detected_keep_lang, keep_lang):
                     keep_lang_filtered_count += 1
                     logger.info(f'Filtered out: {region.text}')
@@ -2980,7 +3269,8 @@ class MangaTranslator:
             text_regions,
             right_to_left=config.render.rtl,
             img=ctx.img_rgb,
-            force_simple_sort=config.force_simple_sort
+            force_simple_sort=config.force_simple_sort,
+            panels=getattr(ctx, 'detected_panels', None),
         )   
         
         
@@ -3012,14 +3302,7 @@ class MangaTranslator:
 
     @staticmethod
     def _get_context_region_count(region: Any) -> int:
-        lines = getattr(region, 'lines', None)
-        if lines is None:
-            return 1
-
-        try:
-            return max(int(len(lines)), 1)
-        except TypeError:
-            return 1
+        return resolve_effective_region_line_count(region)
 
     def _build_page_context_entries(self, ctx: Context) -> List[dict]:
         entries = []
@@ -3304,15 +3587,38 @@ class MangaTranslator:
                     if remaining_mask is ctx.mask:
                         remaining_mask = ctx.mask.copy()
 
-                    async def _inpaint_block(crop, msk):
-                        self._check_cancelled()
-                        return await dispatch_inpainting(
-                            config.inpainter.inpainter, crop, msk, config.inpainter,
-                            config.inpainter.inpainting_size, self.device, self.verbose)
+                    block_dispatch_time = 0.0
+                    prev_block_shape = None
 
-                    result, block_count = await inpaint_regions_per_block(
-                        filled_img, remaining_mask, _inpaint_block)
-                    logger.info(f"[Inpainting] Per-block inpainting completed: {block_count} isolated masks")
+                    async def _inpaint_block(crop, msk):
+                        nonlocal block_dispatch_time, prev_block_shape
+                        self._check_cancelled()
+                        block_shape = tuple(crop.shape[:2]) if getattr(crop, 'ndim', 0) >= 2 else None
+                        if prev_block_shape is not None and block_shape != prev_block_shape:
+                            _clear_cuda_per_block_caches(self.device)
+                        t0 = time.perf_counter()
+                        try:
+                            return await dispatch_inpainting(
+                                config.inpainter.inpainter, crop, msk, config.inpainter,
+                                config.inpainter.inpainting_size, self.device, self.verbose)
+                        finally:
+                            prev_block_shape = block_shape
+                            block_dispatch_time += time.perf_counter() - t0
+
+                    use_canvas_buckets = _should_use_per_block_canvas_buckets(self.device)
+                    try:
+                        result, block_count = await inpaint_regions_per_block(
+                            filled_img, remaining_mask, _inpaint_block, text_regions,
+                            config.inpainter.inpainting_size,
+                            use_canvas_buckets=use_canvas_buckets)
+                    finally:
+                        if prev_block_shape is not None:
+                            _clear_cuda_per_block_caches(self.device)
+                    # dispatch 含按需下载/加载模型，首次调用会明显偏大，故不称 model time
+                    logger.info(
+                        f"[Inpainting] Per-block inpainting completed: {block_count} blocks, "
+                        f"canvas_buckets={'on' if use_canvas_buckets else 'off'}, "
+                        f"dispatch total {block_dispatch_time:.2f}s (incl. first model load)")
                     return result
 
                 img_for_inpaint, mask_for_inpaint = filled_img, remaining_mask
@@ -4914,8 +5220,14 @@ class MangaTranslator:
 
         if self.verbose and ctx.text_regions:
             show_panels = not config.force_simple_sort  # 当不使用简单排序时显示panel
-            bboxes = visualize_textblocks(cv2.cvtColor(ctx.img_rgb, cv2.COLOR_BGR2RGB), ctx.text_regions, 
-                                        show_panels=show_panels, img_rgb=ctx.img_rgb, right_to_left=config.render.rtl)
+            bboxes = visualize_textblocks(
+                cv2.cvtColor(ctx.img_rgb, cv2.COLOR_BGR2RGB),
+                ctx.text_regions,
+                show_panels=show_panels,
+                img_rgb=ctx.img_rgb,
+                right_to_left=config.render.rtl,
+                panels=getattr(ctx, 'detected_panels', None),
+            )
             imwrite_unicode(self._result_path('bboxes.png'), bboxes, logger)
 
         # Apply pre-dictionary after textline merge
@@ -5723,7 +6035,8 @@ class MangaTranslator:
             return True
             
         # 将所有翻译合并为一个文本进行检测
-        merged_text = ''.join(all_translations)
+        merged_text = ' '.join(all_translations)
+        langid_text = clean_text_for_langid(merged_text) or merged_text
         
         # logger.info(f'Target language check - Merged text preview (first 200 chars): "{merged_text[:200]}"')
         # logger.info(f'Target language check - Total merged text length: {len(merged_text)} characters')
@@ -5731,7 +6044,7 @@ class MangaTranslator:
         
         # 使用py3langid进行语言检测
         try:
-            detected_lang, confidence = langid.classify(merged_text)
+            detected_lang, confidence = langid.classify(langid_text)
             detected_language = ISO_639_1_TO_VALID_LANGUAGES.get(detected_lang, 'UNKNOWN')
             if detected_language != 'UNKNOWN':
                 detected_language = detected_language.upper()

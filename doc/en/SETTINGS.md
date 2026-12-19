@@ -39,16 +39,15 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Current UI location: `Settings` -> `Translation` -> `Target Language`
   - Common choices include `Simplified Chinese`, `Traditional Chinese`, `English`, `Japanese`, `Korean`, and more.
 
-- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by detected source language. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
+- **`Keep Source Language` (`keep_lang`)**: after text-box merging, filter which regions continue through later processing by the source language's writing system. Non-matching regions stay unchanged and are not inpainted, translated, or rendered.
   - Current UI location: `Settings` -> `Translation` -> `Keep Source Language`
   - Default: `none` / `No Filter`
-  - Use case: when translating English-release Japanese manga, keep only English text and try to skip Japanese titles, sound effects, or decorative text that should stay unchanged.
+  - Use case: when translating English/Spanish/Russian/etc. releases of Japanese manga or Korean manhwa, keep dialogue in the target writing system and skip untranslated Japanese/Korean/Chinese titles, sound effects, or decorative text.
   - Pipeline stage: this only affects the normal `OCR -> text-box merge -> inpaint / translation / render` main flow, and runs after region merging.
-  - English rule: pure Latin letters, numbers, spaces, and common English punctuation are prioritized as `ENG`.
-  - Japanese rule: text containing hiragana or katakana is prioritized as `JPN`.
-  - Shared CJK rule: if text contains only Han characters and no kana, the app does not force a strict Chinese-vs-Japanese split. It treats it as shared CJK text, so `CHS`, `CHT`, and `JPN` all keep it. This avoids accidental filtering of short terms such as `開始` or `決戦`.
+  - Script-family rule: matching is deterministic by Unicode writing system (for example, Latin languages such as `ENG`/`ESP`/`FRA`/`DEU` share the Latin group, `RUS`/`UKR` share Cyrillic, `ARA`/`PER` share Arabic, while Thai, Korean Hangul, and Japanese kana are distinct). Same-script languages are not separated from each other so short or ALL-CAPS comic bubbles are not mistakenly dropped.
+  - Japanese and shared CJK rule: text containing hiragana or katakana is classified as `JPN`. If text contains Han characters without kana or Hangul, it is treated as shared CJK text so `CHS`, `CHT`, and `JPN` all keep it (avoiding accidental filtering of short terms such as `開始` or `決戦`).
   - Usage suggestions:
-    - for English comics, `paddleocr_latin` is recommended, together with `Keep Source Language = ENG`
+    - for English, Spanish, or other Latin-script comics, select the corresponding source language (e.g. `ENG`, `ESP`) together with `paddleocr_latin` or `hayai_ocr`
     - if you do not want to filter any text, keep it at `none`
 
 - **`Enable Streaming` (`enable_streaming`)**: control whether supported translators prefer streaming responses.
@@ -304,6 +303,7 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - `default`: default detector (`DBNet + ResNet34`)
   - `ctd`: comic text detector
   - `craft`: CRAFT detector
+  - `koharu_layout_highres`: high-resolution instance segmentation detector (RF-DETR Seg 2XL, 1920px) outputting block-level dialogue and SFX, with native SFX filtering, bubble-mask reuse (skips MangaLens), and panel reuse (skips Kumiko); recommended `text_threshold` is around `0.30`. Best paired with block/multi-line OCRs (`hayai_ocr`, `mocr`, `paddleocr_vl`, `openai_ocr`, `gemini_ocr`), while single-line OCRs (`48px`, `48px_ctc`, `32px`, `paddleocr*`) are also supported via automatic glyph-projection line splitting. On GPU, half-precision errors or non-finite outputs automatically fall back to FP32, and the inference dtype can also be overridden via `MANGA_KOHARU_DTYPE=fp32|fp16|bf16`.
 
 - **`Detection Size` (`detection_size`)**: image scale size used during detection.
   - Current UI location: `Settings` -> `Detection` -> `Detection Size`
@@ -345,15 +345,13 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - In `Export Original Text` / `Export Translation`: the imported boxes are used directly and the mask is not saved to JSON
   - In `Import Translation and Render`: the JSON text boxes are not overwritten; imported YOLO boxes are only used when the JSON is missing a mask and one must be generated
 
-- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection.
+- **`Enable YOLO Detection` (`use_yolo_obb`)**: use YOLO oriented bounding boxes as assisted detection (automatically skipped when using `koharu_layout_highres`).
   - Current UI location: `Settings` -> `Detection` -> `Enable YOLO Detection`
   - Helps improve detection accuracy
 
-- **`SFX Filter` (`use_sfx_filter`)**: filter main-detector boxes that lack YOLO support. Disabled by default.
-  - Keep a main box when it is fully wrapped by a YOLO `other` box
-  - Keep a main box when its overlap with another YOLO OBB box reaches `yolo_obb_overlap_threshold`
-  - Filter it when neither condition is met, reducing false detections from sound effects and decorative text
-  - Requires `use_yolo_obb`
+- **`SFX Filter` (`use_sfx_filter`)**: filter sound-effect (SFX) detection boxes. Disabled by default.
+  - With `koharu_layout_highres`: filters natively using the model's own `onomatopoeia` class and bubble masks (**does not require `use_yolo_obb`**)
+  - With other detectors (requires `use_yolo_obb`): keeps a main box when it is fully wrapped by a YOLO `other` box or overlaps another YOLO OBB box at or above `yolo_obb_overlap_threshold`; filters it otherwise
 
 - **`YOLO Confidence Threshold` (`yolo_obb_conf`)**: confidence threshold for YOLO-assisted detection.
   - Current UI location: `Settings` -> `Detection` -> `YOLO Confidence Threshold`
