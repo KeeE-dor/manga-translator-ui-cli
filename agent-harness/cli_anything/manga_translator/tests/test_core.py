@@ -2074,3 +2074,262 @@ def test_daemon_idle_timeout_shutdown(tmp_path: Path) -> None:
         assert not state_path.exists()
     finally:
         server.shutdown_cleanly()
+
+
+
+# ---------------------------------------------------------------------------
+# Direct API translation (--via api) tests
+# ---------------------------------------------------------------------------
+
+
+def test_api_resolve_settings_and_sanitized_inspect(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.api_translator import (
+        inspect_api_config,
+        resolve_api_runtime_settings,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    (repo / "config" / "config.json").write_text(
+        json.dumps(
+            {
+                "use_custom_api_params": True,
+                "translator": {
+                    "translator": "openai_hq",
+                    "max_requests_per_minute": 12,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo / "config" / "custom_api_params.json").write_text(
+        json.dumps({"openai": {"temperature": 0.25}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.core.api_translator._load_dotenv_best_effort",
+        lambda _root=None: None,
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-slot-one")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://proxy.example.com/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_API_KEY_2", "sk-secret-slot-two")
+    monkeypatch.setenv("OPENAI_API_KEY_ROTATION_STRATEGY", "failover")
+
+    settings = resolve_api_runtime_settings(repo_root=repo)
+    assert settings.provider == "openai"
+    assert settings.translator_name == "openai_hq"
+    assert settings.base_url == "https://proxy.example.com/v1"
+    assert settings.model == "gpt-4o-mini"
+    assert len(settings.candidates) >= 2
+    assert settings.max_requests_per_minute == 12
+    assert settings.custom_api_params.get("openai", {}).get("temperature") == 0.25
+
+    summary = inspect_api_config(repo_root=repo)
+    assert summary["ok"] is True
+    assert summary["provider"] == "openai"
+    assert summary["slot_count"] >= 2
+    serialized = json.dumps(summary)
+    assert "sk-secret-slot-one" not in serialized
+    assert "sk-secret-slot-two" not in serialized
+
+
+def test_api_call_failover_and_multimodal_payloads(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.api_translator import (
+        ApiRuntimeSettings,
+        call_api_translate,
+    )
+
+    img = tmp_path / "p0.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_post(url, headers, payload, timeout, proxy):
+        calls.append({"url": url, "headers": headers, "payload": payload})
+        if len(calls) == 1:
+            return 429, {"error": "rate_limit"}, "rate limit exceeded"
+        return (
+            200,
+            {"choices": [{"message": {"content": "<<<TRANSLATIONS_START>>>\n#P0\n0\t你好\n<<<TRANSLATIONS_END>>>"}}]},
+            "",
+        )
+
+    settings = ApiRuntimeSettings(
+        provider="openai",
+        translator_name="openai",
+        base_url="https://api.example.com/v1",
+        model="gpt-4o",
+        api_key="k1",
+        candidates=[
+            {"slot": 1, "api_key": "k1", "base_url": "https://api.example.com/v1", "model": "gpt-4o"},
+            {"slot": 2, "api_key": "k2", "base_url": "https://api.example.com/v1", "model": "gpt-4o"},
+        ],
+        strategy="failover",
+        custom_api_params={"openai": {"temperature": 0.2}},
+        use_custom_api_params=True,
+    )
+    res = call_api_translate(
+        "sys prompt",
+        "user tsv",
+        settings=settings,
+        attach_files=[str(img)],
+        http_post_fn=fake_post,
+    )
+    assert len(calls) == 2
+    assert res["slot"] == 2
+    assert "<<<TRANSLATIONS_START>>>" in res["summary"]
+    # Verify multimodal image_url was attached
+    user_msg = calls[1]["payload"]["messages"][-1]["content"]
+    assert isinstance(user_msg, list)
+    assert any(part.get("type") == "image_url" for part in user_msg)
+    assert calls[1]["payload"]["temperature"] == 0.2
+
+    # Verify Gemini inline_data multimodal payload
+    gem_calls: list[dict[str, Any]] = []
+
+    def fake_gem_post(url, headers, payload, timeout, proxy):
+        gem_calls.append({"url": url, "payload": payload})
+        return (
+            200,
+            {"candidates": [{"content": {"parts": [{"text": "<<<TRANSLATIONS_START>>>\n#P0\n0\t你好\n<<<TRANSLATIONS_END>>>"}]}}]},
+            "",
+        )
+
+    gem_settings = ApiRuntimeSettings(
+        provider="gemini",
+        translator_name="gemini",
+        base_url="https://generativelanguage.googleapis.com",
+        model="gemini-2.0-flash",
+        api_key="gk1",
+        candidates=[
+            {"slot": 1, "api_key": "gk1", "base_url": "https://generativelanguage.googleapis.com", "model": "gemini-2.0-flash"}
+        ],
+    )
+    gres = call_api_translate(
+        "sys prompt",
+        "user tsv",
+        settings=gem_settings,
+        attach_files=[str(img)],
+        http_post_fn=fake_gem_post,
+    )
+    assert gres["provider"] == "gemini"
+    parts = gem_calls[0]["payload"]["contents"][0]["parts"]
+    assert any("inline_data" in p for p in parts)
+
+
+def test_concurrent_pipeline_via_api_batch_fallback_refusal_and_glossary(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.core.api_translator import ApiTranslateError
+    from cli_anything.manga_translator.core.export import run_concurrent_pipeline
+
+    manga_dir = tmp_path / "api_book"
+    manga_dir.mkdir()
+    img0 = manga_dir / "01.png"
+    img1 = manga_dir / "02.png"
+    img0.write_bytes(b"\x89PNG\r\n\x1a\n")
+    img1.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    proj = create_project([str(manga_dir)], name="api_book")
+
+    class _FakeWorker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def run_stage(self, stage, image_paths, **kwargs):
+            p = Path(image_paths[0])
+            work_json = p.parent / "manga_translator_work" / "json" / f"{p.stem}_translations.json"
+            work_json.parent.mkdir(parents=True, exist_ok=True)
+            if stage == "extract":
+                if p.stem == "01":
+                    regs = [{"text": "太郎おはよう", "translation": "", "lines": 1}]
+                else:
+                    regs = [{"text": "禁断の台詞", "translation": "", "lines": 1}]
+                work_json.write_text(json.dumps({str(p): {"regions": regs}}, ensure_ascii=False), encoding="utf-8")
+                return {"ok": True, "items": [{"image_path": str(p), "json_path": str(work_json), "ok": True}]}
+            if stage == "inpaint":
+                return {"ok": True, "items": [{"image_path": str(p), "inpainted_path": str(p.with_suffix(".inp.png")), "ok": True}]}
+            if stage == "render":
+                out_dir = p.parent / "Chinese"
+                out_dir.mkdir(exist_ok=True)
+                out_p = out_dir / f"{p.stem}.png"
+                out_p.write_bytes(b"rendered")
+                return {"ok": True, "items": [{"image_path": str(p), "output_path": str(out_p), "ok": True}]}
+            return {"ok": True, "items": []}
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-concurrent")
+
+    def fake_api_call(sys_p, usr_p, *, settings, attach_files=None, timeout_sec=180):
+        # Batch with both pages: only return page 0 + extracted term, miss page 1
+        if "#P0" in usr_p and "#P1" in usr_p:
+            return {
+                "summary": (
+                    "<<<TRANSLATIONS_START>>>\n#P0\n0\t太郎早上好\n<<<TRANSLATIONS_END>>>\n"
+                    "<<<NEW_TERMS_START>>>\nPerson\t太郎\t太郎\n<<<NEW_TERMS_END>>>"
+                ),
+                "provider": "openai",
+                "model": "gpt-4o",
+                "slot": 1,
+            }
+        # Single-page fallback for page 1: simulate safety refusal
+        raise ApiTranslateError("PROHIBITED_CONTENT", error="api_refusal", refusal=True)
+
+    res = run_concurrent_pipeline(
+        proj,
+        via="api",
+        api_provider="openai",
+        batch_pages=5,
+        max_retries=2,
+        skip_on_refusal=True,
+        inpaint=True,
+        no_render=False,
+        extract_glossary=True,
+        save_glossary=False,
+        prompt_file="",
+        worker_factory=_FakeWorker,
+        api_call_fn=fake_api_call,
+    )
+    assert res["ok"] is True
+    assert res["via"] == "api"
+    assert res["translated_pages"] == 1
+    assert res["rendered_pages"] == 1
+    assert len(res["skipped_pages"]) == 1
+    assert res["skipped_pages"][0]["page"] == 1
+    assert res["extracted_terms_count"] == 1
+    assert res["saved_glossary_path"] == ""
+    assert (manga_dir / "Chinese" / "01.png").is_file()
+    assert not (manga_dir / "Chinese" / "02.png").is_file()
+
+
+def test_cli_check_api_and_mode_exclusivity(tmp_path: Path, monkeypatch) -> None:
+    from cli_anything.manga_translator.manga_translator_cli import cli
+
+    runner = CliRunner()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-cli-check-secret")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://api.example.com/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(
+        "cli_anything.manga_translator.core.api_translator._load_dotenv_best_effort",
+        lambda _root=None: None,
+    )
+
+    r_check = runner.invoke(cli, ["--json", "translate", "check-api", "--api-provider", "openai"])
+    assert r_check.exit_code == 0, r_check.output
+    data = json.loads(r_check.output.strip())
+    assert data["ok"] is True
+    assert data["provider"] == "openai"
+    assert data["has_api_key"] is True
+    assert "sk-cli-check-secret" not in r_check.output
+
+    # Mutual exclusion: --via api + --self-translate must fail
+    manga_dir = tmp_path / "excl_book"
+    manga_dir.mkdir()
+    (manga_dir / "01.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    r_excl1 = runner.invoke(cli, ["--json", "pipeline", "run", str(manga_dir), "--via", "api", "--self-translate"])
+    assert r_excl1.exit_code != 0
+
+    # Mutual exclusion: --via api + GemLatch-only --port must fail
+    r_excl2 = runner.invoke(cli, ["--json", "pipeline", "run", str(manga_dir), "--via", "api", "--port", "3006"])
+    assert r_excl2.exit_code != 0

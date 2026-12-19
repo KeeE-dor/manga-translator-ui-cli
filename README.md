@@ -14,7 +14,8 @@
 - **多通道翻译（含独立全局 CLI 配置文件 `config/cli_config.json`）**：
   - `--via agent` / `--self-translate`（GitHub 模板 `config/cli_config.example.json` 默认开启）：**无需 GemLatch**，同样支持**三路并发流水线**（后台常驻轻量级本地 GPU 守护进程 `AgentGpuDaemon`：`urgent_extract > render > prefetch_extract` 优先级调度、10 分钟空闲自动退出释放显存），提取完第 1 批立刻交由 Agent 翻译，后台持续预提取后续页，每次 `translate agent-submit` 非阻塞入队渲染并秒领下一批，支持 `translate agent-status` 查看实时三路进度；
   - `--via gemlatch`（与 `--self-translate` 严格互斥）：通过 [GemLatch](https://github.com/DicSeek/gemlatch) 外包给 Gemini Web，主 Agent 极低 Token 消耗；
-  - `--via cmd`：对接任意外部脚本 / DeepSeek / OpenAI 兼容 API / 本地 Ollama / Sakura 模型；
+  - `--via api`（**直接复用桌面端 API 配置**）：自动继承桌面端 `.env` + `config/config.json` + 多 Key 故障转移/轮换 + `custom_api_params.json` + RPM 限流（支持 OpenAI/兼容中转站、Gemini、Sakura），同样走三路并发流水线、Compact TSV、多页分批+失败降级逐页与阅后即焚临时术语表；可用 `translate check-api` 脱敏自检；
+  - `--via cmd`：对接任意外部脚本 / 本地自定义命令；
   - `--via builtin`：直接调用 `config/config.json` 内置翻译器；
   - 可用 `cli-anything-manga-translator config cli-show` / `config cli-set via gemlatch|agent` 随时切换本机默认模式（配置存于 `.gitignore` 排除的 `config/cli_config.json`）。
 - **自定义多页分批 + 遇风控自动降级逐页**：
@@ -73,6 +74,10 @@ cli-anything-manga-translator --json --project "D:\manga\你的漫画目录\mang
 # 方式 B：GemLatch 并发外包模式（每批 5 页、遇风控降级逐页、单页重试 3 次、自动删旧会话/关旧标签页）
 cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via gemlatch --inpaint --preset chinese_png
 
+# 方式 C：直连 API 并发模式（100% 复用桌面端 .env / config.json / 多 Key 轮换，先自检再开跑）
+cli-anything-manga-translator --json translate check-api
+cli-anything-manga-translator --json pipeline run "D:\manga\你的漫画目录" --via api --inpaint --preset chinese_png
+
 # 查看或修改本机 CLI 默认配置（config/cli_config.json）
 cli-anything-manga-translator config cli-show
 cli-anything-manga-translator config cli-set via gemlatch   # 或 agent
@@ -95,7 +100,7 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 ## 目录说明
 
-- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 77 项单元测试
+- `agent-harness/`：PEP 420 规范的 `cli-anything-manga-translator` CLI 套件及 81 项单元测试
 - `local_plugins/`：桌面端 Qt UI 零侵入增强插件（通过 `.pth` 自动挂载）
 - `skills/`：可供各大 AI Agent 直接加载的 `SKILL.md`
 - `CLI_DEPLOYMENT_AND_USAGE.md`：完整部署教程、GemLatch 配置与参数速查手册

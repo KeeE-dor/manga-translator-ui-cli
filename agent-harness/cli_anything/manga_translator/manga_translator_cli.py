@@ -18,6 +18,11 @@ from cli_anything.manga_translator.core.agent_translator import (
     get_current_agent_batch,
     submit_agent_batch,
 )
+from cli_anything.manga_translator.core.api_translator import (
+    ApiTranslateError,
+    inspect_api_config,
+    translate_via_api,
+)
 from cli_anything.manga_translator.core.cli_config import (
     DEFAULT_CLI_CONFIG,
     GEMLATCH_ONLY_OPTIONS,
@@ -209,6 +214,22 @@ def _handle_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
                 "error": exc.error,
                 "message": str(exc),
                 "exit_code": exc.exit_code,
+                "details": exc.details,
+            }
+            if json_mode:
+                click.echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            else:
+                click.echo(f"Error [{exc.error}]: {exc}", err=True)
+            if state is not None and state.repl_mode:
+                return None
+            sys.exit(exc.exit_code)
+        except ApiTranslateError as exc:
+            payload = {
+                "ok": False,
+                "error": exc.error,
+                "message": str(exc),
+                "exit_code": exc.exit_code,
+                "refusal": exc.refusal,
                 "details": exc.details,
             }
             if json_mode:
@@ -656,6 +677,149 @@ def translate_check_gemlatch(state: _CliState, port: int) -> None:
     _emit(state, res, f"GemLatch health ok={res['ok']} url={res['url']}")
     if not res["ok"] and not state.repl_mode:
         sys.exit(int(res.get("exit_code") or 10))
+
+
+@translate.command("check-api")
+@click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None, help="Override desktop API provider.")
+@click.option("--api-model", default=None, help="Override desktop API model.")
+@click.option("--api-base", default=None, help="Override desktop API base URL.")
+@_PASS_STATE
+@_handle_errors
+def translate_check_api(
+    state: _CliState,
+    api_provider: Optional[str],
+    api_model: Optional[str],
+    api_base: Optional[str],
+) -> None:
+    """Inspect resolved desktop MTU API configuration (sanitized, never prints keys)."""
+    res = inspect_api_config(provider=api_provider, model=api_model, base_url=api_base)
+    _emit(
+        state,
+        res,
+        f"API config ok={res['ok']} provider={res['provider']} model={res['model']} "
+        f"base={res['base_url']} slots={res['slot_count']} has_key={res['has_api_key']}",
+    )
+    if not res["ok"] and not state.repl_mode:
+        sys.exit(2)
+
+
+@translate.command("api")
+@click.option("--pages", "pages_spec", default=None, help="Page subset expression.")
+@click.option("--target-lang", default="CHS", show_default=True)
+@click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.option("--batch-regions", type=int, default=150, show_default=True)
+@click.option("--batch-pages", type=int, default=5, show_default=True)
+@click.option("--timeout-sec", type=int, default=180, show_default=True)
+@click.option("--max-retries", type=int, default=3, show_default=True)
+@click.option("--semantic-linebreak/--no-semantic-linebreak", default=None)
+@click.option("--multimodal/--no-multimodal", default=False, show_default=True)
+@click.option("--glossary", "glossary_file", default=None)
+@click.option("--extract-glossary/--no-extract-glossary", default=None)
+@click.option("--save-glossary/--no-save-glossary", default=False, show_default=True)
+@click.option("--save-glossary-name", default=None)
+@click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None)
+@click.option("--api-model", default=None)
+@click.option("--api-base", default=None)
+@click.option("--all", "include_all", is_flag=True, help="Re-translate regions that already have translations.")
+@click.option("--no-apply", is_flag=True, help="Return translated TSV/JSON without writing page JSONs.")
+@click.option("--keep-original-txt", is_flag=True, help="Keep originals/*_original.txt after apply.")
+@_PASS_STATE
+@_handle_errors
+def translate_api_cmd(
+    state: _CliState,
+    pages_spec: Optional[str],
+    target_lang: str,
+    prompt_file: Optional[str],
+    batch_regions: int,
+    batch_pages: int,
+    timeout_sec: int,
+    max_retries: int,
+    semantic_linebreak: Optional[bool],
+    multimodal: bool,
+    glossary_file: Optional[str],
+    extract_glossary: Optional[bool],
+    save_glossary: bool,
+    save_glossary_name: Optional[str],
+    api_provider: Optional[str],
+    api_model: Optional[str],
+    api_base: Optional[str],
+    include_all: bool,
+    no_apply: bool,
+    keep_original_txt: bool,
+) -> None:
+    """Export manifest, translate via desktop-configured API in batches, and apply."""
+    proj = _require_project(state)
+    manifest = export_manifest(
+        proj,
+        pages_spec=pages_spec,
+        untranslated_only=not include_all,
+        dedup=True,
+        skip_punct=True,
+    )
+    batch_apply_receipts: list[dict[str, Any]] = []
+
+    def _apply_batch_immediately(
+        batch_idx: int,
+        total_batches: int,
+        batch_patch: dict[str, Any],
+        missing_info: dict[str, Any],
+    ) -> None:
+        if no_apply or state.dry_run:
+            return
+        has_any = bool(batch_patch.get("dedup")) or any(
+            bool(v) for v in (batch_patch.get("pages") or {}).values()
+        )
+        if not has_any:
+            return
+        receipt = apply_translations(
+            proj,
+            batch_patch,
+            keep_original_txt=keep_original_txt,
+            session=state.session if batch_idx == 1 else None,
+            postprocess=True,
+        )
+        state.session.mark_modified(True)
+        batch_apply_receipts.append(receipt)
+        click.echo(
+            f"[api batch {batch_idx}/{total_batches}] applied {receipt['regions_updated']} regions "
+            f"across {receipt['pages_updated']} pages (missing={missing_info.get('missing_count', 0)})",
+            err=True,
+        )
+
+    trans_res = translate_via_api(
+        proj,
+        manifest,
+        target_lang=target_lang,
+        prompt_file=prompt_file,
+        batch_regions=batch_regions,
+        batch_pages=batch_pages,
+        max_retries=max_retries,
+        timeout_sec=timeout_sec,
+        on_batch_done=_apply_batch_immediately,
+        semantic_linebreak=semantic_linebreak,
+        multimodal=multimodal,
+        glossary_file=glossary_file,
+        extract_glossary=extract_glossary,
+        save_glossary=save_glossary,
+        save_glossary_name=save_glossary_name,
+        api_provider=api_provider,
+        api_model=api_model,
+        api_base=api_base,
+    )
+    if not no_apply and not state.dry_run:
+        trans_res["batch_apply_receipts"] = batch_apply_receipts
+        trans_res["apply"] = {
+            "ok": True,
+            "batches_applied": len(batch_apply_receipts),
+            "regions_updated": sum(r.get("regions_updated", 0) for r in batch_apply_receipts),
+        }
+    _emit(
+        state,
+        trans_res,
+        f"API ({trans_res['provider']}/{trans_res['model']}) translated {trans_res['translated_dedup']} dedup + "
+        f"{trans_res['translated_regions']} regions in {trans_res['batches']} batches "
+        f"(missing={trans_res['missing']['missing_count']}).",
+    )
 
 
 @translate.command("gemlatch")
@@ -1144,8 +1308,11 @@ def pipeline() -> None:
 
 @pipeline.command("run")
 @click.argument("inputs", nargs=-1, required=False)
-@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "agent", "cmd", "builtin"]), default="gemlatch", show_default=True)
-@click.option("--self-translate/--no-self-translate", default=False, show_default=True, help="Translate directly by the calling AI Agent without GemLatch (mutually exclusive with --via gemlatch).")
+@click.option("--via", "--mode", "via", type=click.Choice(["gemlatch", "agent", "api", "cmd", "builtin"]), default="gemlatch", show_default=True)
+@click.option("--self-translate/--no-self-translate", default=False, show_default=True, help="Translate directly by the calling AI Agent without GemLatch (mutually exclusive with --via gemlatch / --via api).")
+@click.option("--api-provider", type=click.Choice(["openai", "gemini", "sakura"]), default=None, help="Override desktop API provider for --via api (defaults to config/config.json + .env).")
+@click.option("--api-model", default=None, help="Override desktop API model for --via api.")
+@click.option("--api-base", default=None, help="Override desktop API base URL for --via api.")
 @click.option("--target-lang", default="CHS", show_default=True)
 @click.option("--prompt-file", type=click.Path(exists=True, dir_okay=False), default=None)
 @click.option("--translate-cmd", default=None, help="External command for --via cmd (reads TSV from stdin, outputs translated TSV to stdout).")
@@ -1185,6 +1352,9 @@ def pipeline_run(
     inputs: tuple[str, ...],
     via: str,
     self_translate: bool,
+    api_provider: Optional[str],
+    api_model: Optional[str],
+    api_base: Optional[str],
     target_lang: str,
     prompt_file: Optional[str],
     translate_cmd: Optional[str],
@@ -1280,6 +1450,9 @@ def pipeline_run(
     timeout_sec = int(_pick("timeout_sec", timeout_sec))
     gemlatch_timeout_sec = int(_pick("gemlatch_timeout_sec", gemlatch_timeout_sec))
     daemon_idle_timeout = int(_pick("daemon_idle_timeout", daemon_idle_timeout))
+    api_provider = _pick("api_provider", api_provider)
+    api_model = _pick("api_model", api_model)
+    api_base = _pick("api_base", api_base)
     overwrite = bool(_pick("overwrite", overwrite))
 
     proj = _require_or_auto_project(state, inputs)
@@ -1318,6 +1491,9 @@ def pipeline_run(
         timeout_sec=timeout_sec,
         gemlatch_timeout_sec=gemlatch_timeout_sec,
         daemon_idle_timeout=daemon_idle_timeout,
+        api_provider=api_provider,
+        api_model=api_model,
+        api_base=api_base,
         overwrite=overwrite,
     )
     stages_keys = list((res.get("stages") or {}).keys())

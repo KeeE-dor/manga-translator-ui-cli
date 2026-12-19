@@ -62,7 +62,20 @@ cli-anything-manga-translator --json --project "<dir>/manga_translator_work/cli_
 
 Global CLI preferences live in `config/cli_config.json` (falling back to `config/cli_config.example.json`):
 - `cli-anything-manga-translator --json config cli-show`
-- `cli-anything-manga-translator --json config cli-set via agent` (or `gemlatch`)
+- `cli-anything-manga-translator --json config cli-set via agent` (or `gemlatch` / `api`)
+
+## Direct API Mode (`--via api`, Reuses Desktop MTU `.env` & `config/config.json`)
+
+When the user wants to translate via their desktop-configured API (OpenAI / OpenAI-compatible proxy / Gemini / Sakura with multi-key rotation & custom API params) while keeping the 3-way concurrent pipeline, Compact TSV, batch fallback, and decoupled glossary:
+
+```bash
+# 1. Inspect resolved desktop API settings (sanitized, never prints keys)
+cli-anything-manga-translator --json translate check-api
+
+# 2. Run full 3-way concurrent pipeline via desktop API config
+cli-anything-manga-translator --json pipeline run "<dir>" --via api --inpaint --preset chinese_png
+# Optional overrides: --api-provider openai|gemini|sakura --api-model <model> --api-base <url> --multimodal
+```
 
 ## Resumable Step-by-Step Workflow (Recommended for Long Books 30+ Pages)
 

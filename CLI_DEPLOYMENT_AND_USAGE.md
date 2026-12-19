@@ -189,9 +189,10 @@ python -m pytest agent-harness/cli_anything/manga_translator/tests/test_core.py 
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--via / --mode` | 由 `config/cli_config.json` 决定（GitHub 模板默认 `agent`） | 翻译通道：`agent`（Agent 自翻译）/ `gemlatch` / `cmd` / `builtin` |
+| `--via / --mode` | 由 `config/cli_config.json` 决定（GitHub 模板默认 `agent`） | 翻译通道：`agent`（Agent 自翻译）/ `gemlatch` / `api`（直连桌面端 API）/ `cmd` / `builtin` |
+| `--api-provider` / `--api-model` / `--api-base` | 跟随桌面端 `.env` + `config.json` | `--via api` 模式下临时覆盖桌面端 API 提供商（`openai`/`gemini`/`sakura`）、模型或接口地址 |
 | `--self-translate / --no-self-translate` | 由 `config/cli_config.json` 决定 | 启用 Agent 自翻译模式（与 `--via gemlatch` 及 GemLatch 专属参数严格互斥） |
-| `--concurrent / --no-concurrent` | `concurrent` | 启用三路并发流水线（`gemlatch` 与 `agent` 均默认开启；`agent` 模式通过本地常驻 GPU 守护进程实现边翻边提边渲染） |
+| `--concurrent / --no-concurrent` | `concurrent` | 启用三路并发流水线（`gemlatch`、`api`、`agent` 均默认开启；`agent` 模式通过本地常驻 GPU 守护进程实现边翻边提边渲染） |
 | `--daemon-idle-timeout` | `600` | `agent` 并发模式下后台 GPU 守护进程空闲自动退出释放显存的秒数（默认 600 秒） |
 | `--batch-pages` | `5` | 每批合并发送的页数；失败/风控时自动降级为逐页发送 |
 | `--max-retries` | `3` | 单页失败/漏行/拒答时的独立重试次数 |

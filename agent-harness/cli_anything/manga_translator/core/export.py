@@ -293,21 +293,79 @@ def run_concurrent_pipeline(
     extract_glossary: Optional[bool] = None,
     save_glossary: bool = False,
     save_glossary_name: Optional[str] = None,
+    via: str = "gemlatch",
+    api_provider: Optional[str] = None,
+    api_model: Optional[str] = None,
+    api_base: Optional[str] = None,
+    api_call_fn: Any = None,
     worker_factory: Any = None,
     invoke_gemlatch_fn: Any = None,
 ) -> dict[str, Any]:
     """Run page-level concurrent Extract <-> Translate <-> Render pipeline."""
-    health = check_gemlatch_health(port=port)
-    if not health.get("ok"):
-        raise GemlatchError(
-            f"GemLatch gateway unavailable at http://127.0.0.1:{port}/health "
-            f"({health.get('error')}: {health.get('detail', '')}).",
-            exit_code=10,
-            error="gateway_unreachable",
-            details=health,
+    norm_via = str(via or "gemlatch").strip().lower()
+    if norm_via not in {"gemlatch", "api"}:
+        raise ValueError(f"Unsupported concurrent pipeline mode '{via}'. Expected gemlatch or api.")
+
+    api_settings: Any = None
+    if norm_via == "api":
+        from cli_anything.manga_translator.core.api_translator import (
+            ApiTranslateError,
+            build_api_prompts,
+            call_api_translate,
+            resolve_api_runtime_settings,
         )
-    binary = find_gemlatch_binary(gemlatch_bin)
-    invoke_fn = invoke_gemlatch_fn or _invoke_gemlatch
+
+        api_settings = resolve_api_runtime_settings(
+            provider=api_provider,
+            model=api_model,
+            base_url=api_base,
+            config_overrides=project.get("config_overrides") if isinstance(project.get("config_overrides"), dict) else None,
+        )
+        if api_call_fn is None and not api_settings.candidates:
+            raise ApiTranslateError(
+                f"No API key configured for provider '{api_settings.provider}'. "
+                "Configure your API key in desktop MTU (.env) or pass --api-provider.",
+                error="api_config_error",
+                exit_code=2,
+            )
+        binary = ""
+        _api_caller = api_call_fn or call_api_translate
+
+        def _invoke_api_adapter(_bin: str, _task_text: str, **kwargs: Any) -> dict[str, Any]:
+            sys_p = str(kwargs.pop("_api_system_prompt", "") or "")
+            usr_p = str(kwargs.pop("_api_user_prompt", "") or _task_text)
+            attach = kwargs.get("attach_files")
+            t_sec = int(kwargs.get("timeout_sec") or gemlatch_timeout_sec or 180)
+            try:
+                return _api_caller(
+                    sys_p,
+                    usr_p,
+                    settings=api_settings,
+                    attach_files=attach,
+                    timeout_sec=t_sec,
+                )
+            except ApiTranslateError as exc:
+                is_fatal = exc.error in {"api_config_error", "api_auth_error"}
+                raise GemlatchError(
+                    str(exc),
+                    exit_code=10 if is_fatal else (15 if exc.error == "api_rate_limited" else 2),
+                    error=exc.error,
+                    details={"refusal": exc.refusal, **exc.details},
+                ) from exc
+
+        invoke_fn = _invoke_api_adapter
+    else:
+        health = check_gemlatch_health(port=port)
+        if not health.get("ok"):
+            raise GemlatchError(
+                f"GemLatch gateway unavailable at http://127.0.0.1:{port}/health "
+                f"({health.get('error')}: {health.get('detail', '')}).",
+                exit_code=10,
+                error="gateway_unreachable",
+                details=health,
+            )
+        binary = find_gemlatch_binary(gemlatch_bin)
+        invoke_fn = invoke_gemlatch_fn or _invoke_gemlatch
     worker_cls = worker_factory or PersistentBackendWorker
 
     if preset not in EXPORT_PRESETS:
@@ -465,20 +523,6 @@ def run_concurrent_pipeline(
                 return True, page_patch_map, last_refusal
             f_sub = _build_subset_batch(page_batch, missing_info) if attempt > 1 else page_batch
             retry_glossary = session_glossary.match_for_texts([t for _rid, t in orig_rows])
-            retry_task = _build_task_prompt(
-                f_sub,
-                target_lang=target_lang,
-                prompt_instructions=prompt_instructions,
-                glossary=retry_glossary,
-                batch_index=fpidx + 1,
-                total_batches=total_pages,
-                is_retry=True,
-                include_guidelines=True,
-                line_break_instructions=lb_instructions,
-                multimodal=False,
-                extract_glossary=use_extract_glossary,
-            )
-            real_send_count_ref[0] += 1
             retry_kwargs: dict[str, Any] = {
                 "port": port,
                 "cdp_port": cdp_port,
@@ -489,6 +533,37 @@ def run_concurrent_pipeline(
                 "ui_mode": ui_mode,
                 "attach_files": None,
             }
+            if norm_via == "api":
+                sys_p, usr_p = build_api_prompts(
+                    f_sub,
+                    target_lang=target_lang,
+                    prompt_instructions=prompt_instructions,
+                    glossary=retry_glossary,
+                    batch_index=fpidx + 1,
+                    total_batches=total_pages,
+                    is_retry=True,
+                    line_break_instructions=lb_instructions,
+                    multimodal=False,
+                    extract_glossary=use_extract_glossary,
+                )
+                retry_task = usr_p
+                retry_kwargs["_api_system_prompt"] = sys_p
+                retry_kwargs["_api_user_prompt"] = usr_p
+            else:
+                retry_task = _build_task_prompt(
+                    f_sub,
+                    target_lang=target_lang,
+                    prompt_instructions=prompt_instructions,
+                    glossary=retry_glossary,
+                    batch_index=fpidx + 1,
+                    total_batches=total_pages,
+                    is_retry=True,
+                    include_guidelines=True,
+                    line_break_instructions=lb_instructions,
+                    multimodal=False,
+                    extract_glossary=use_extract_glossary,
+                )
+            real_send_count_ref[0] += 1
             old_url = active_chat_url_ref[0]
             if invoke_fn is _invoke_gemlatch and delete_old_chat and old_url:
                 retry_kwargs["delete_old_chat_url"] = old_url
@@ -716,19 +791,38 @@ def run_concurrent_pipeline(
                     for _rid, t in rows
                 ]
                 batch_glossary = session_glossary.match_for_texts(batch_texts)
-                task_text = _build_task_prompt(
-                    batch_obj,
-                    target_lang=target_lang,
-                    prompt_instructions=prompt_instructions,
-                    glossary=batch_glossary,
-                    batch_index=active_pages[0] + 1,
-                    total_batches=total_pages,
-                    is_retry=False,
-                    include_guidelines=include_guidelines,
-                    line_break_instructions=lb_instructions,
-                    multimodal=bool(multimodal),
-                    extract_glossary=use_extract_glossary,
-                )
+                api_extra_kwargs: dict[str, Any] = {}
+                if norm_via == "api":
+                    include_guidelines = True
+                    sys_p, usr_p = build_api_prompts(
+                        batch_obj,
+                        target_lang=target_lang,
+                        prompt_instructions=prompt_instructions,
+                        glossary=batch_glossary,
+                        batch_index=active_pages[0] + 1,
+                        total_batches=total_pages,
+                        is_retry=False,
+                        line_break_instructions=lb_instructions,
+                        multimodal=bool(multimodal),
+                        extract_glossary=use_extract_glossary,
+                    )
+                    task_text = usr_p
+                    api_extra_kwargs["_api_system_prompt"] = sys_p
+                    api_extra_kwargs["_api_user_prompt"] = usr_p
+                else:
+                    task_text = _build_task_prompt(
+                        batch_obj,
+                        target_lang=target_lang,
+                        prompt_instructions=prompt_instructions,
+                        glossary=batch_glossary,
+                        batch_index=active_pages[0] + 1,
+                        total_batches=total_pages,
+                        is_retry=False,
+                        include_guidelines=include_guidelines,
+                        line_break_instructions=lb_instructions,
+                        multimodal=bool(multimodal),
+                        extract_glossary=use_extract_glossary,
+                    )
                 with tempfile.TemporaryDirectory(prefix=f"mt_mm_b{active_pages[0]}_") as mm_dir:
                     attachments = (
                         _prepare_batch_attachments(
@@ -741,11 +835,12 @@ def run_concurrent_pipeline(
                         "port": port,
                         "cdp_port": cdp_port,
                         "timeout_sec": gemlatch_timeout_sec,
-                        "continue_chat": (real_send_count > 1),
+                        "continue_chat": (real_send_count > 1) if norm_via == "gemlatch" else False,
                         "mention": mention,
                         "web_model": web_model,
                         "ui_mode": ui_mode,
                         "attach_files": attachments or None,
+                        **api_extra_kwargs,
                     }
                     if invoke_fn is _invoke_gemlatch and delete_old_chat and real_send_count == 1 and active_chat_url_ref[0]:
                         call_kwargs["delete_old_chat_url"] = active_chat_url_ref[0]
@@ -1206,9 +1301,10 @@ def run_concurrent_pipeline(
         },
     )
 
+    translate_stage_key = "translate_api" if norm_via == "api" else "translate_gemlatch"
     return {
         "ok": len(failed_pages) == 0,
-        "via": "gemlatch",
+        "via": norm_via,
         "concurrent": True,
         "extracted_pages": extracted_pages,
         "translated_pages": translated_pages,
@@ -1223,7 +1319,7 @@ def run_concurrent_pipeline(
         "worker_log_file": worker_log_file,
         "stages": {
             "extract": {"ok": True, "processed": extracted_pages},
-            "translate_gemlatch": {
+            translate_stage_key: {
                 "ok": True,
                 "translated_pages": translated_pages,
                 "cache_hits": cache_hits,
@@ -1270,12 +1366,15 @@ def run_pipeline(
     save_glossary_name: Optional[str] = None,
     concurrent: bool = True,
     daemon_idle_timeout: int = 600,
+    api_provider: Optional[str] = None,
+    api_model: Optional[str] = None,
+    api_base: Optional[str] = None,
 ) -> dict[str, Any]:
     """Execute end-to-end extraction, translation, optional inpainting, and rendering."""
     mode = str(via or "gemlatch").strip().lower()
-    if mode not in {"gemlatch", "agent", "cmd", "builtin"}:
+    if mode not in {"gemlatch", "agent", "api", "cmd", "builtin"}:
         raise ValueError(
-            f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, agent, cmd, or builtin."
+            f"Unsupported pipeline translation mode '{via}'. Expected gemlatch, agent, api, cmd, or builtin."
         )
 
     if mode == "agent":
@@ -1304,7 +1403,7 @@ def run_pipeline(
             daemon_idle_timeout=daemon_idle_timeout,
         )
 
-    if mode == "gemlatch" and concurrent:
+    if mode in {"gemlatch", "api"} and concurrent:
         return run_concurrent_pipeline(
             project,
             target_lang=target_lang,
@@ -1336,6 +1435,10 @@ def run_pipeline(
             extract_glossary=extract_glossary,
             save_glossary=save_glossary,
             save_glossary_name=save_glossary_name,
+            via=mode,
+            api_provider=api_provider,
+            api_model=api_model,
+            api_base=api_base,
         )
 
     summary: dict[str, Any] = {"ok": True, "via": mode, "stages": {}}
@@ -1443,6 +1546,46 @@ def run_pipeline(
             }
 
         apply_res = apply_translations(project, cmd_patch, keep_original_txt=False)
+        summary["stages"]["apply"] = apply_res
+    elif mode == "api":
+        from cli_anything.manga_translator.core.api_translator import translate_via_api
+
+        trans_res = translate_via_api(
+            project,
+            manifest,
+            target_lang=target_lang,
+            prompt_file=prompt_file,
+            batch_regions=batch_regions,
+            batch_pages=batch_pages,
+            max_retries=max_retries,
+            timeout_sec=gemlatch_timeout_sec,
+            skip_on_refusal=skip_on_refusal,
+            semantic_linebreak=semantic_linebreak,
+            multimodal=multimodal,
+            multimodal_max_size=multimodal_max_size,
+            glossary_file=glossary_file,
+            extract_glossary=extract_glossary,
+            save_glossary=save_glossary,
+            save_glossary_name=save_glossary_name,
+            api_provider=api_provider,
+            api_model=api_model,
+            api_base=api_base,
+        )
+        summary["stages"]["translate_api"] = {
+            "provider": trans_res["provider"],
+            "model": trans_res["model"],
+            "batches": trans_res["batches"],
+            "translated_dedup": trans_res["translated_dedup"],
+            "translated_regions": trans_res["translated_regions"],
+            "missing": trans_res["missing"],
+            "skipped_batches": trans_res.get("skipped_batches", []),
+            "extracted_terms_count": trans_res.get("extracted_terms_count", 0),
+            "saved_glossary_path": trans_res.get("saved_glossary_path", ""),
+            "log_file": trans_res.get("log_file", ""),
+        }
+        summary["log_file"] = trans_res.get("log_file", "")
+
+        apply_res = apply_translations(project, trans_res["patch"], keep_original_txt=False, postprocess=True)
         summary["stages"]["apply"] = apply_res
     else:
         trans_res = translate_via_gemlatch(

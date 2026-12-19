@@ -43,6 +43,9 @@ DEFAULT_CLI_CONFIG: dict[str, Any] = {
     "timeout_sec": 3600,
     "gemlatch_timeout_sec": 600,
     "daemon_idle_timeout": 600,
+    "api_provider": None,
+    "api_model": None,
+    "api_base": None,
 }
 
 GEMLATCH_ONLY_OPTIONS = frozenset(
@@ -120,7 +123,23 @@ def validate_cli_mode_exclusivity(
         ValueError: When Agent self-translation and GemLatch outsourcing are requested together.
     """
     norm_via = str(via or "gemlatch").strip().lower()
+    if norm_via not in {"agent", "gemlatch", "api", "cmd", "builtin"}:
+        raise ValueError(
+            f"Unsupported --via mode '{via}'. Expected agent, gemlatch, api, cmd, or builtin."
+        )
     explicit_gl = list(explicit_gemlatch_opts or [])
+
+    if norm_via == "api":
+        if self_translate_from_cli and self_translate:
+            raise ValueError(
+                "--self-translate cannot be combined with --via api; direct API mode and Agent self-translation are mutually exclusive."
+            )
+        if explicit_gl:
+            flags = ", ".join(f"--{k.replace('_', '-')}" for k in sorted(explicit_gl))
+            raise ValueError(
+                f"Direct API mode (--via api) is mutually exclusive with GemLatch-only option(s): {flags}."
+            )
+        return "api", False
 
     # Both flags explicitly passed on the command line in conflict
     if via_from_cli and self_translate_from_cli:
