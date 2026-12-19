@@ -15,11 +15,23 @@ else:
     import fcntl
 
 
-def _acquire_file_lock(handle: Any) -> None:
+def _acquire_file_lock(handle: Any, timeout_sec: float = 5.0) -> None:
     """Acquire an exclusive advisory lock on an open file handle."""
     if os.name == "nt":
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            try:
+                handle.seek(0)
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(" ")
+                    handle.flush()
+                    handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except (OSError, PermissionError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.03)
     else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
 
@@ -27,8 +39,11 @@ def _acquire_file_lock(handle: Any) -> None:
 def _release_file_lock(handle: Any) -> None:
     """Release an exclusive advisory lock acquired via ``_acquire_file_lock``."""
     if os.name == "nt":
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
     else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 

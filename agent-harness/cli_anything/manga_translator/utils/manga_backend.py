@@ -195,11 +195,14 @@ def main() -> None:
                 effective_chinese = prev_chinese_enabled
             effective_chinese = bool(effective_chinese)
 
+            chinese_changed = False
             if enhancements_mod is not None and hasattr(enhancements_mod, "set_save_to_chinese_dir_enabled"):
-                try:
-                    enhancements_mod.set_save_to_chinese_dir_enabled(effective_chinese)
-                except Exception:
-                    pass
+                if prev_chinese_enabled is None or effective_chinese != prev_chinese_enabled:
+                    try:
+                        enhancements_mod.set_save_to_chinese_dir_enabled(effective_chinese)
+                        chinese_changed = True
+                    except Exception:
+                        pass
 
             cfg_dict = _load_config_dict(repo_root, config_overrides)
             cli_cfg = cfg_dict.setdefault("cli", {})
@@ -426,6 +429,12 @@ def main() -> None:
                             "error": str(exc),
                         }
 
+            if chinese_changed and enhancements_mod is not None and prev_chinese_enabled is not None:
+                try:
+                    enhancements_mod.set_save_to_chinese_dir_enabled(prev_chinese_enabled)
+                except Exception:
+                    pass
+
             ordered_items = [items_by_path[p] for p in image_paths if p in items_by_path]
             _emit_json(
                 {
@@ -473,7 +482,18 @@ class PersistentBackendWorker:
         self._log_file = self.repo_root / "result" / f"cli_worker_{time.strftime('%Y%m%d_%H%M%S')}.log"
         self._log_file.parent.mkdir(parents=True, exist_ok=True)
         self._stderr_handle = open(self._log_file, "a", encoding="utf-8", buffering=1)
+        self._proc: Optional[subprocess.Popen[str]] = None
+        try:
+            self._spawn_proc()
+        except Exception:
+            try:
+                self._stderr_handle.close()
+            except Exception:
+                pass
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            raise
 
+    def _spawn_proc(self) -> None:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
@@ -537,17 +557,20 @@ class PersistentBackendWorker:
             "output_format": output_format,
         }
         with self._lock:
-            if self._proc.stdin is None or self._proc.stdout is None:
+            if self._proc is None or self._proc.poll() is not None:
+                self._spawn_proc()
+            if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
                 raise RuntimeError("PersistentBackendWorker pipes are closed.")
             self._proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             self._proc.stdin.flush()
 
             result_queue: queue.Queue[Optional[str]] = queue.Queue(maxsize=1)
+            active_proc = self._proc
 
             def _reader() -> None:
                 try:
                     while True:
-                        raw = self._proc.stdout.readline()
+                        raw = active_proc.stdout.readline()
                         if not raw:
                             result_queue.put(None)
                             return
@@ -563,7 +586,7 @@ class PersistentBackendWorker:
             try:
                 raw_json = result_queue.get(timeout=timeout_sec)
             except queue.Empty:
-                # Terminate poisoned worker so subsequent calls respawn cleanly instead of reading late stdout.
+                # Terminate poisoned worker and close pipes so subsequent calls respawn cleanly.
                 proc = self._proc
                 self._proc = None
                 if proc is not None:
@@ -572,6 +595,12 @@ class PersistentBackendWorker:
                         proc.wait(timeout=3.0)
                     except Exception:
                         pass
+                    for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
                 return {
                     "ok": False,
                     "stage": stage,
@@ -746,11 +775,12 @@ def _decode_mask_from_json(json_path: Path):
 
 
 def _has_original_txt(image_path: str) -> list[str]:
+    import glob as _glob
     p = Path(image_path)
     originals_dir = p.parent / "manga_translator_work" / "originals"
     if not originals_dir.is_dir():
         return []
-    return [str(hit) for hit in sorted(originals_dir.glob(f"{p.stem}_original.*")) if hit.is_file()]
+    return [str(hit) for hit in sorted(originals_dir.glob(f"{_glob.escape(p.stem)}_original.*")) if hit.is_file()]
 
 
 async def _run_stage(payload: dict) -> dict:

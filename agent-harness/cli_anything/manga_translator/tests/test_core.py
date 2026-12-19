@@ -2815,3 +2815,138 @@ def test_translate_via_api_clears_glossary_in_finally_on_exception(tmp_path: Pat
         )
     # Glossary extracted from batch 1 must have been persisted in finally: despite batch 2 auth error
     assert (save_dir / "dict" / "glossaries" / "saved_on_abort.yaml").is_file()
+
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Round-2 deep-audit bugs (9 fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_get_original_txt_paths_handles_bracketed_filenames(tmp_path: Path) -> None:
+    from cli_anything.manga_translator.core.manifest import get_original_txt_paths
+
+    ch_dir = tmp_path / "bracket_book"
+    img = _write_dummy_image(ch_dir / "[Group] Page [01].png")
+    orig_dir = ch_dir / "manga_translator_work" / "originals"
+    orig_dir.mkdir(parents=True)
+    orig_txt = orig_dir / "[Group] Page [01]_original.txt"
+    orig_txt.write_text("stale original", encoding="utf-8")
+
+    hits = get_original_txt_paths(str(img))
+    assert hits == [orig_txt]
+
+
+def test_persistent_worker_respawns_after_timeout(monkeypatch) -> None:
+    from cli_anything.manga_translator.utils.manga_backend import (
+        PersistentBackendWorker,
+        _WORKER_JSON_PREFIX,
+    )
+
+    worker = PersistentBackendWorker.__new__(PersistentBackendWorker)
+    worker._lock = threading.Lock()
+    worker._log_file = Path("dummy.log")
+
+    class _HungProc:
+        def __init__(self) -> None:
+            self.stdin = self
+            self.stdout = self
+            self.closed = False
+
+        def poll(self):
+            return None
+
+        def write(self, _s: str) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def readline(self) -> str:
+            import time as _t
+            _t.sleep(0.3)
+            return ""
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return -9
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _HealthyProc:
+        def __init__(self) -> None:
+            self.stdin = self
+            self.stdout = self
+            self._sent = False
+
+        def poll(self):
+            return None
+
+        def write(self, _s: str) -> None:
+            self._sent = True
+
+        def flush(self) -> None:
+            pass
+
+        def readline(self) -> str:
+            return _WORKER_JSON_PREFIX + json.dumps({"ok": True, "stage": "extract", "items": []}) + "\n"
+
+    spawned: list[bool] = []
+
+    def fake_spawn() -> None:
+        spawned.append(True)
+        worker._proc = _HealthyProc()
+
+    hung = _HungProc()
+    worker._proc = hung
+    monkeypatch.setattr(worker, "_spawn_proc", fake_spawn)
+
+    res1 = worker.run_stage("extract", ["a.png"], timeout_sec=0.05)
+    assert res1["ok"] is False
+    assert hung.closed is True
+    assert worker._proc is None
+
+    res2 = worker.run_stage("extract", ["a.png"], timeout_sec=5)
+    assert spawned == [True]
+    assert res2["ok"] is True
+
+
+def test_desktop_plugin_safe_float_style_patch_and_refcounted_glossary_sessions() -> None:
+    import importlib.util
+
+    plugin_path = Path(__file__).resolve().parents[4] / "local_plugins" / "custom_enhancements.py"
+    spec = importlib.util.spec_from_file_location("_test_custom_enhancements", plugin_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Malformed numeric clipboard strings must not crash with ValueError
+    patch_dict = mod._build_copied_style_patch(
+        None,
+        {
+            "font_family": "SimHei",
+            "font_color": "#ffffff",
+            "stroke_color": "#000000",
+            "stroke_width": "",
+            "line_spacing": "bad",
+            "letter_spacing": None,
+        },
+    )
+    assert patch_dict["stroke_width"] == 0.07
+    assert patch_dict["line_spacing"] == 1.0
+    assert patch_dict["letter_spacing"] == 1.0
+
+    # Overlapping glossary sessions must preserve terms until depth reaches 0
+    mod.begin_glossary_session(source_hint="outer", glossary_path_override="")
+    try:
+        mod.merge_session_glossary_terms([{"category": "Person", "original": "太郎", "translation": "太郎"}])
+        mod.begin_glossary_session(source_hint="inner", glossary_path_override="")
+        mod.end_glossary_session(source_hint="inner", save_override=False)
+        snap = mod.get_session_glossary_snapshot()
+        assert len(snap.get("Person") or []) == 1
+    finally:
+        mod.end_glossary_session(source_hint="outer", save_override=False)
+    assert len(mod.get_session_glossary_snapshot().get("Person") or []) == 0

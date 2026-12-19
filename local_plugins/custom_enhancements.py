@@ -912,10 +912,19 @@ def _patch_rich_text_editor_components_module(mod: Any) -> bool:
     return True
 
 
+_FONT_CACHE_INDEX_MTIME_NS: int | None = None
+
+
 def _load_font_cache_index() -> Dict[str, Any]:
-    global _FONT_CACHE_INDEX
+    global _FONT_CACHE_INDEX, _FONT_CACHE_INDEX_MTIME_NS
     with _FONT_CACHE_LOCK:
-        if _FONT_CACHE_INDEX is not None:
+        current_mtime_ns: int | None = None
+        try:
+            if os.path.isfile(FONT_CACHE_INDEX_PATH):
+                current_mtime_ns = os.stat(FONT_CACHE_INDEX_PATH).st_mtime_ns
+        except Exception:
+            current_mtime_ns = None
+        if _FONT_CACHE_INDEX is not None and current_mtime_ns == _FONT_CACHE_INDEX_MTIME_NS:
             return _FONT_CACHE_INDEX
         data: Dict[str, Any] = {}
         try:
@@ -927,17 +936,23 @@ def _load_font_cache_index() -> Dict[str, Any]:
         except Exception as exc:
             logger.debug("Failed to load font cache index: %s", exc)
         _FONT_CACHE_INDEX = data
+        _FONT_CACHE_INDEX_MTIME_NS = current_mtime_ns
         return _FONT_CACHE_INDEX
 
 
 def _save_font_cache_index(index: Dict[str, Any]) -> None:
+    global _FONT_CACHE_INDEX_MTIME_NS
     with _FONT_CACHE_LOCK:
         try:
             os.makedirs(FONT_CACHE_DIR, exist_ok=True)
-            tmp_path = FONT_CACHE_INDEX_PATH + ".tmp"
+            tmp_path = f"{FONT_CACHE_INDEX_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(index, f, ensure_ascii=False)
             os.replace(tmp_path, FONT_CACHE_INDEX_PATH)
+            try:
+                _FONT_CACHE_INDEX_MTIME_NS = os.stat(FONT_CACHE_INDEX_PATH).st_mtime_ns
+            except Exception:
+                _FONT_CACHE_INDEX_MTIME_NS = None
         except Exception as exc:
             logger.debug("Failed to save font cache index: %s", exc)
 
@@ -973,7 +988,7 @@ def _patch_fonts_runtime_module(mod: Any) -> bool:
             digest = hashlib.sha1(norm_key.encode("utf-8")).hexdigest()[:16]
             cache_filename = f"{digest}{ext}"
             cache_path = os.path.join(FONT_CACHE_DIR, cache_filename)
-            tmp_font = cache_path + ".tmp"
+            tmp_font = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp_font, "wb") as f:
                 f.write(data)
             os.replace(tmp_font, cache_path)
@@ -1110,25 +1125,29 @@ def _build_copied_style_patch(controller: Any, clipboard_data: dict) -> dict:
     )
     patch["stroke_color"] = stroke_color
 
+    def _safe_float(val: Any, default: float) -> float:
+        if val is None:
+            return default
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return default
+
     # 4. 描边宽度
     stroke_width = clipboard_data.get("stroke_width")
-    patch["stroke_width"] = float(stroke_width) if stroke_width is not None else 0.07
+    patch["stroke_width"] = _safe_float(stroke_width, 0.07)
 
     # 5. 行间距
     line_spacing = clipboard_data.get("line_spacing")
     if line_spacing is None:
         line_spacing = getattr(render_defaults, "line_spacing", None) if render_defaults is not None else None
-        if line_spacing is None:
-            line_spacing = 1.0
-    patch["line_spacing"] = float(line_spacing)
+    patch["line_spacing"] = _safe_float(line_spacing, 1.0)
 
     # 6. 字间距
     letter_spacing = clipboard_data.get("letter_spacing")
     if letter_spacing is None:
         letter_spacing = getattr(render_defaults, "letter_spacing", None) if render_defaults is not None else None
-        if letter_spacing is None:
-            letter_spacing = 1.0
-    patch["letter_spacing"] = float(letter_spacing)
+    patch["letter_spacing"] = _safe_float(letter_spacing, 1.0)
 
     return patch
 
@@ -1578,7 +1597,7 @@ def _get_baberu_ocr_class():
             if device == "cuda" and torch.cuda.is_available():
                 self.device = "cuda"
                 self.use_gpu = True
-                model_dtype = torch.bfloat16
+                model_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
             elif device == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
                 self.device = "mps"
                 self.use_gpu = True
@@ -1726,6 +1745,7 @@ _GLOSSARY_CAT_MAP = {
 _GLOSSARY_LOCK = threading.RLock()
 _SESSION_GLOSSARY: Dict[str, List[Dict[str, Any]]] = {c: [] for c in _GLOSSARY_CATEGORIES}
 _SESSION_GLOSSARY_ACTIVE: bool = False
+_SESSION_GLOSSARY_DEPTH: int = 0
 _SESSION_SOURCE_HINT: str = ""
 _SESSION_MODIFIED: bool = False
 
@@ -1854,8 +1874,11 @@ def list_available_glossaries() -> List[Dict[str, str]]:
 
 
 def begin_glossary_session(source_hint: str = "", glossary_path_override: str | None = None) -> None:
-    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
+    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_GLOSSARY_DEPTH, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
     with _GLOSSARY_LOCK:
+        _SESSION_GLOSSARY_DEPTH += 1
+        if _SESSION_GLOSSARY_DEPTH > 1:
+            return
         _SESSION_GLOSSARY = _empty_glossary_dict()
         _SESSION_GLOSSARY_ACTIVE = True
         _SESSION_SOURCE_HINT = str(source_hint or "").strip()
@@ -1917,9 +1940,13 @@ def get_session_glossary_snapshot() -> Dict[str, List[Dict[str, Any]]]:
 
 
 def end_glossary_session(source_hint: str = "", save_override: bool | None = None, save_name_override: str | None = None) -> str:
-    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
+    global _SESSION_GLOSSARY, _SESSION_GLOSSARY_ACTIVE, _SESSION_GLOSSARY_DEPTH, _SESSION_SOURCE_HINT, _SESSION_MODIFIED
     saved_path = ""
     with _GLOSSARY_LOCK:
+        if _SESSION_GLOSSARY_DEPTH > 1:
+            _SESSION_GLOSSARY_DEPTH -= 1
+            return ""
+        _SESSION_GLOSSARY_DEPTH = 0
         should_save = is_save_extracted_glossary_enabled() if save_override is None else bool(save_override)
         term_count = _glossary_term_count(_SESSION_GLOSSARY)
         if should_save and term_count > 0:
@@ -2039,15 +2066,11 @@ def _patch_translation_service_module(mod: Any) -> bool:
         return False
 
     async def _hooked_translate_batch(self, *args, **kwargs):
-        with _GLOSSARY_LOCK:
-            need_session = not _SESSION_GLOSSARY_ACTIVE
-            if need_session:
-                begin_glossary_session(source_hint="editor_batch")
+        begin_glossary_session(source_hint="editor_batch")
         try:
             return await orig_translate_batch(self, *args, **kwargs)
         finally:
-            if need_session:
-                end_glossary_session(source_hint="editor_batch")
+            end_glossary_session(source_hint="editor_batch")
 
     cls.translate_batch = _hooked_translate_batch
     cls._custom_glossary_service_patched = True

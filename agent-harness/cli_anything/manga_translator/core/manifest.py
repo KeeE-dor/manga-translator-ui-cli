@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import glob
 import json
 import re
 import unicodedata
@@ -336,7 +337,7 @@ def get_original_txt_paths(image_path: str) -> list[Path]:
     originals_dir = img.parent / "manga_translator_work" / "originals"
     if not originals_dir.is_dir():
         return []
-    hits = sorted(originals_dir.glob(f"{img.stem}_original.*"))
+    hits = sorted(originals_dir.glob(f"{glob.escape(img.stem)}_original.*"))
     return [p for p in hits if p.is_file()]
 
 
